@@ -41,13 +41,35 @@ pub async fn run_daemon(opts: DaemonOptions) -> crate::Result<()> {
     let reranker: Arc<dyn ohara_core::embed::RerankProvider> =
         Arc::new(ohara_embed::LazyFastEmbedReranker::new());
     let engine = Arc::new(RetrievalEngine::new(embedder, reranker));
-    let stop = CancellationToken::new();
-    stop_on_signal(stop.clone())?;
-    run_until_stopped(engine, opts, stop).await
+    run_until_signalled(engine, opts).await
 }
 
-/// Turn SIGTERM / SIGINT into a clean stop: in-flight requests and a running
-/// index job finish, then the socket, pid and readiness files are removed.
+/// [`run_daemon_with_engine`], also stopping on SIGTERM / SIGINT.
+async fn run_until_signalled(
+    engine: Arc<RetrievalEngine>,
+    opts: DaemonOptions,
+) -> crate::Result<()> {
+    let stop = CancellationToken::new();
+    stop_on_signal(stop.clone())?;
+    let result = run_until_stopped(engine, opts, stop, HEARTBEAT_PERIOD).await;
+    restore_default_signals();
+    result
+}
+
+/// Let a signal kill the process again. The caller's runtime still waits for
+/// blocking work such as a model load, and by then the task that
+/// [`stop_on_signal`] spawned is gone while Tokio's handler stays installed
+/// and would swallow the signal.
+fn restore_default_signals() {
+    for signal_number in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: SIG_DFL installs no handler code, and both numbers are
+        // valid catchable signals.
+        unsafe { libc::signal(signal_number, libc::SIG_DFL) };
+    }
+}
+
+/// Turn SIGTERM / SIGINT into a clean stop: in-flight requests get a few
+/// seconds, a running index job finishes, then the socket, pid and readiness files are removed.
 /// Waiting for an index job can take minutes, so a second signal exits at
 /// once, as the first did before this handler existed.
 fn stop_on_signal(stop: CancellationToken) -> crate::Result<()> {
@@ -57,7 +79,7 @@ fn stop_on_signal(stop: CancellationToken) -> crate::Result<()> {
     };
     let mut terminate = listen(SignalKind::terminate())?;
     let mut interrupt = listen(SignalKind::interrupt())?;
-    // Lives as long as the process: it only ever waits for signals.
+    // Lives as long as the runtime: it only ever waits for signals.
     tokio::spawn(async move {
         loop {
             let signal_number = tokio::select! {
@@ -80,14 +102,18 @@ pub async fn run_daemon_with_engine(
     engine: Arc<RetrievalEngine>,
     opts: DaemonOptions,
 ) -> crate::Result<()> {
-    run_until_stopped(engine, opts, CancellationToken::new()).await
+    run_until_stopped(engine, opts, CancellationToken::new(), HEARTBEAT_PERIOD).await
 }
 
+/// How often the daemon refreshes its registry record.
+const HEARTBEAT_PERIOD: Duration = Duration::from_secs(30);
+
 /// [`run_daemon_with_engine`], also stopping when the caller cancels `stop`.
-async fn run_until_stopped(
+pub(crate) async fn run_until_stopped(
     engine: Arc<RetrievalEngine>,
     opts: DaemonOptions,
     stop: CancellationToken,
+    heartbeat_period: Duration,
 ) -> crate::Result<()> {
     let listener_engine = engine.clone();
     let listener_stop = stop.clone();
@@ -128,19 +154,16 @@ async fn run_until_stopped(
         }
     }
 
-    if let Some(reg_path) = opts.registry_path.clone() {
-        let pid = std::process::id();
-        let watchdog_stop = stop.clone();
+    // Beats until the last job has finished, not just until `stop`: a record
+    // that expires during a long job hides the daemon from `ohara index`.
+    let heartbeat = opts.registry_path.clone().map(|reg_path| {
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                if watchdog_stop.is_cancelled() {
-                    break;
-                }
-                crate::lifecycle::heartbeat(&reg_path, pid);
+                tokio::time::sleep(heartbeat_period).await;
+                crate::lifecycle::heartbeat(&reg_path, std::process::id());
             }
-        });
-    }
+        })
+    });
 
     if opts.idle_timeout_secs > 0 {
         let idle = Duration::from_secs(opts.idle_timeout_secs);
@@ -191,6 +214,12 @@ async fn run_until_stopped(
     stop.cancel();
     if let Err(e) = index_worker.await {
         tracing::warn!(error = %e, "index worker join");
+    }
+    if let Some(heartbeat) = heartbeat {
+        heartbeat.abort();
+    }
+    if let Some(reg_path) = &opts.registry_path {
+        crate::lifecycle::unregister(reg_path, std::process::id());
     }
     let listener_result = listener_result?;
     let _ = std::fs::remove_file(&opts.pid_file);
@@ -392,6 +421,72 @@ mod tests {
         // (b) The emptied stale-version dir is removed.
         assert!(!stale.exists(), "stale version dir must be removed");
         assert!(current.exists(), "current version dir must be untouched");
+    }
+
+    const STUCK_CHILD_DIR: &str = "OHARA_TEST_STUCK_CHILD_DIR";
+
+    /// Not a test by itself: the process that
+    /// `a_second_signal_ends_a_daemon_stuck_in_blocking_work` signals.
+    #[test]
+    fn stuck_daemon_child() {
+        let Ok(dir) = std::env::var(STUCK_CHILD_DIR) else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // Stands in for a model load that outlives the shutdown.
+            tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(60)));
+            let opts = DaemonOptions {
+                socket: dir.join("d.sock"),
+                pid_file: dir.join("d.pid"),
+                readiness_file: dir.join("d.ready"),
+                idle_timeout_secs: 0,
+                registry_path: None,
+                reranker_idle_secs: 0,
+            };
+            run_until_signalled(Arc::new(make_test_engine()), opts)
+                .await
+                .unwrap();
+        });
+        std::fs::write(dir.join("stopped"), "").unwrap();
+        drop(rt); // waits for the blocking task
+    }
+
+    #[test]
+    fn a_second_signal_ends_a_daemon_stuck_in_blocking_work() {
+        fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+            let started = std::time::Instant::now();
+            while !done() {
+                assert!(started.elapsed() < Duration::from_secs(20), "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "daemon::tests::stuck_daemon_child"])
+            .env(STUCK_CHILD_DIR, tmp.path())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: signals the child spawned above, which is not reaped yet.
+        let terminate = || assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+
+        wait_until("child ready", || tmp.path().join("d.ready").exists());
+        terminate();
+        wait_until("child stopped", || tmp.path().join("stopped").exists());
+        assert!(child.try_wait().unwrap().is_none(), "child must be stuck");
+        terminate();
+        let started = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if started.elapsed() > Duration::from_secs(10) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("the second signal was ignored");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[tokio::test]

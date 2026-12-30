@@ -151,9 +151,7 @@ impl IndexService {
     fn begin_job<'a>(&'a self, engine: &'a RetrievalEngine) -> crate::Result<JobGuard<'a>> {
         let admission = self.admission();
         if *admission {
-            return Err(EngineError::Internal(
-                "daemon is shutting down; retry once it has stopped".into(),
-            ));
+            return Err(EngineError::Internal(crate::server::SHUTTING_DOWN.into()));
         }
         self.active.fetch_add(1, Ordering::SeqCst);
         engine.touch();

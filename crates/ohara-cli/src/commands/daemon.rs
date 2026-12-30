@@ -13,7 +13,8 @@ pub enum DaemonAction {
     List,
     /// Show currently-alive, healthy daemons and their idle time.
     Status,
-    /// Send a Shutdown request to every alive daemon and remove their entries.
+    /// Ask every alive daemon to shut down. Each finishes a running index
+    /// job first, then removes its own entry.
     Stop,
 }
 
@@ -61,17 +62,14 @@ pub async fn run(action: DaemonAction) -> Result<()> {
                     repo_path: None,
                     method: RequestMethod::Shutdown,
                 };
-                match Client::connect(&d.socket_path).call(req).await {
-                    Ok(_) => {
-                        let _ = reg.unregister(d.pid);
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            pid = d.pid,
-                            error = %e,
-                            "daemon shutdown call failed; leaving registry entry for stale-prune"
-                        );
-                    }
+                // The daemon drops its own entry once it has stopped. Until
+                // then a running index job must stay visible to `ohara index`.
+                if let Err(e) = Client::connect(&d.socket_path).call(req).await {
+                    tracing::warn!(
+                        pid = d.pid,
+                        error = %e,
+                        "daemon shutdown call failed; leaving registry entry for stale-prune"
+                    );
                 }
             }
         }
