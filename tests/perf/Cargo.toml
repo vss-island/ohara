@@ -120,6 +120,14 @@ name = "symbol_bm25_fan_out"
 path = "symbol_bm25_fan_out.rs"
 
 [[test]]
+# Index-write scaling microbench: per-commit storage cost as the index
+# grows; it must stay flat. `#[ignore]`'d; opt in via:
+#   cargo test -p ohara-perf-tests --release -- \
+#       --ignored storage_write_scaling --nocapture
+name = "storage_write_scaling"
+path = "storage_write_scaling.rs"
+
+[[test]]
 # Issue #56 — embed-batch microbench. Times `embed_batch` at varying
 # per-call sizes against BGE-small to surface the saturation curve
 # without indexer/git/storage overhead. `#[ignore]`'d; opt in via:

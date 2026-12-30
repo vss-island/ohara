@@ -22,7 +22,7 @@ pub fn put_for_hunk(tx: &Transaction, hunk_id: i64, symbols: &[HunkSymbol]) -> R
     if symbols.is_empty() {
         return Ok(());
     }
-    let mut stmt = tx.prepare(
+    let mut stmt = tx.prepare_cached(
         "INSERT OR REPLACE INTO hunk_symbol \
          (hunk_id, symbol_kind, symbol_name, qualified_name, attribution_kind) \
          VALUES (?1, ?2, ?3, ?4, ?5)",

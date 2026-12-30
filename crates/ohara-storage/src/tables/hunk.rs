@@ -69,28 +69,11 @@ pub fn put_many_tx(tx: &Transaction<'_>, records: &[HunkRecord]) -> Result<()> {
     // callers. Without this, an interrupted prior run that completed
     // put_commit + put_hunks for some commits would, on resume, see
     // those commits' hunks doubled (no UNIQUE constraint on hunk).
-    let mut shas: Vec<String> = records.iter().map(|r| r.hunk.commit_sha.clone()).collect();
-    shas.sort();
+    let mut shas: Vec<&str> = records.iter().map(|r| r.hunk.commit_sha.as_str()).collect();
+    shas.sort_unstable();
     shas.dedup();
-    for sha in &shas {
-        tx.execute(
-            "DELETE FROM fts_hunk_text WHERE hunk_id IN \
-             (SELECT id FROM hunk WHERE commit_sha = ?1)",
-            params![sha],
-        )?;
-        // Plan 11: same resume-clear pattern for the new
-        // fts_hunk_semantic mirror.
-        tx.execute(
-            "DELETE FROM fts_hunk_semantic WHERE hunk_id IN \
-             (SELECT id FROM hunk WHERE commit_sha = ?1)",
-            params![sha],
-        )?;
-        tx.execute(
-            "DELETE FROM vec_hunk WHERE hunk_id IN \
-             (SELECT id FROM hunk WHERE commit_sha = ?1)",
-            params![sha],
-        )?;
-        tx.execute("DELETE FROM hunk WHERE commit_sha = ?1", params![sha])?;
+    for sha in shas {
+        clear_commit_hunks(tx, sha)?;
     }
     for r in records {
         let fp_id = upsert_file_path(tx, &r.hunk.file_path, r.hunk.language.as_deref())?;
@@ -98,33 +81,29 @@ pub fn put_many_tx(tx: &Transaction<'_>, records: &[HunkRecord]) -> Result<()> {
         // the raw diff. Empty semantic_text from a legacy caller falls
         // back to diff_text via COALESCE so the FTS lane never sees
         // an empty document.
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO hunk (commit_sha, file_path_id, change_kind, diff_text, semantic_text)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                &r.hunk.commit_sha,
-                fp_id,
-                change_kind_to_str(r.hunk.change_kind),
-                &r.hunk.diff_text,
-                if r.semantic_text.is_empty() {
-                    &r.hunk.diff_text
-                } else {
-                    &r.semantic_text
-                },
-            ],
-        )?;
+        )?
+        .execute(params![
+            &r.hunk.commit_sha,
+            fp_id,
+            change_kind_to_str(r.hunk.change_kind),
+            &r.hunk.diff_text,
+            if r.semantic_text.is_empty() {
+                &r.hunk.diff_text
+            } else {
+                &r.semantic_text
+            },
+        ])?;
         let hunk_id: i64 = tx.last_insert_rowid();
         let bytes = vec_to_bytes(&r.diff_emb);
-        tx.execute(
-            "INSERT INTO vec_hunk (hunk_id, diff_emb) VALUES (?1, ?2)",
-            params![hunk_id, bytes],
-        )?;
+        tx.prepare_cached("INSERT INTO vec_hunk (hunk_id, diff_emb) VALUES (?1, ?2)")?
+            .execute(params![hunk_id, bytes])?;
         // Keep the FTS5 hunk-text index in lockstep with the hunk table so
         // BM25 lane queries see new rows immediately.
-        tx.execute(
-            "INSERT INTO fts_hunk_text (hunk_id, content) VALUES (?1, ?2)",
-            params![hunk_id, &r.hunk.diff_text],
-        )?;
+        tx.prepare_cached("INSERT INTO fts_hunk_text (hunk_id, content) VALUES (?1, ?2)")?
+            .execute(params![hunk_id, &r.hunk.diff_text])?;
         // Plan 11: mirror the semantic_text into fts_hunk_semantic
         // so the new BM25-by-semantic-text lane can query it.
         let semantic_for_fts: &str = if r.semantic_text.is_empty() {
@@ -132,16 +111,42 @@ pub fn put_many_tx(tx: &Transaction<'_>, records: &[HunkRecord]) -> Result<()> {
         } else {
             &r.semantic_text
         };
-        tx.execute(
-            "INSERT INTO fts_hunk_semantic (hunk_id, content) VALUES (?1, ?2)",
-            params![hunk_id, semantic_for_fts],
-        )?;
+        tx.prepare_cached("INSERT INTO fts_hunk_semantic (hunk_id, content) VALUES (?1, ?2)")?
+            .execute(params![hunk_id, semantic_for_fts])?;
         // Plan 11: persist per-hunk symbol attribution. The hunk
         // delete above (DELETE FROM hunk WHERE commit_sha = ?1)
         // cascades to hunk_symbol via the ON DELETE CASCADE on the
         // foreign key, so re-indexing the same commit doesn't leak
         // stale rows.
         crate::tables::hunk_symbol::put_for_hunk(tx, hunk_id, &r.symbols)?;
+    }
+    Ok(())
+}
+
+/// Delete every stored hunk of `sha` together with its FTS5 + vec mirrors.
+///
+/// A commit without hunk rows has no mirror rows either (they are always
+/// written and deleted in one transaction), so it returns early. That
+/// matters for speed: the FTS5 `hunk_id` columns are `UNINDEXED`, so each
+/// FTS delete scans its whole table. Paid for every new commit, those
+/// scans made a full index pass quadratic in the size of the history.
+fn clear_commit_hunks(tx: &Transaction<'_>, sha: &str) -> Result<()> {
+    let has_hunks = tx
+        .prepare_cached("SELECT 1 FROM hunk WHERE commit_sha = ?1 LIMIT 1")?
+        .exists(params![sha])?;
+    if !has_hunks {
+        return Ok(());
+    }
+    for sql in [
+        "DELETE FROM fts_hunk_text WHERE hunk_id IN \
+         (SELECT id FROM hunk WHERE commit_sha = ?1)",
+        "DELETE FROM fts_hunk_semantic WHERE hunk_id IN \
+         (SELECT id FROM hunk WHERE commit_sha = ?1)",
+        "DELETE FROM vec_hunk WHERE hunk_id IN \
+         (SELECT id FROM hunk WHERE commit_sha = ?1)",
+        "DELETE FROM hunk WHERE commit_sha = ?1",
+    ] {
+        tx.prepare_cached(sql)?.execute(params![sha])?;
     }
     Ok(())
 }
@@ -676,6 +681,67 @@ mod proptests {
         assert!(bm25_by_text(&c, "why AND", 5, None, None)
             .unwrap()
             .is_empty());
+    }
+
+    thread_local! {
+        static TRACED_SQL: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Run `write` and return the FTS5 delete statements it executed.
+    fn fts_deletes_during(c: &mut Connection, write: impl FnOnce(&mut Connection)) -> Vec<String> {
+        TRACED_SQL.with_borrow_mut(Vec::clear);
+        c.trace(Some(|sql: &str| {
+            TRACED_SQL.with_borrow_mut(|seen| seen.push(sql.to_string()));
+        }));
+        write(c);
+        c.trace(None);
+        TRACED_SQL.with_borrow(|seen| {
+            seen.iter()
+                .filter(|sql| sql.starts_with("DELETE FROM fts_"))
+                .cloned()
+                .collect()
+        })
+    }
+
+    #[test]
+    fn only_a_rewritten_commit_pays_for_the_fts_scans() {
+        // The FTS5 key columns are UNINDEXED, so every delete by key scans
+        // the whole table. Running them for new commits made indexing
+        // quadratic; skipping them for a rewrite would double its rows.
+        let mut c = open_migrated_in_memory();
+        let sha = "c".repeat(40);
+        let record = CommitRecord {
+            ulid: String::new(),
+            meta: CommitMeta {
+                commit_sha: sha.clone(),
+                parent_sha: None,
+                is_merge: false,
+                author: None,
+                ts: 1,
+                message: "m".into(),
+            },
+            message_emb: vec![0.1_f32; 384],
+        };
+        let hunks = [HunkRecord::legacy(
+            Hunk {
+                commit_sha: sha,
+                file_path: "a.rs".into(),
+                language: None,
+                change_kind: ChangeKind::Added,
+                diff_text: "+fn a() {}\n".into(),
+            },
+            vec![0.1_f32; 384],
+        )];
+        let write = |c: &mut Connection| {
+            commit::put(c, &record).unwrap();
+            put_many(c, &hunks).unwrap();
+        };
+
+        assert_eq!(fts_deletes_during(&mut c, write), Vec::<String>::new());
+        let first = snapshot_db(&c);
+        assert_eq!(fts_deletes_during(&mut c, write).len(), 3);
+        assert_eq!(snapshot_db(&c), first, "a rewrite must replace, not add");
     }
 
     proptest! {
