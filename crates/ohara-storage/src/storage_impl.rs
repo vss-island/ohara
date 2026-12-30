@@ -1037,10 +1037,8 @@ mod tests {
         // *every* hunk that touched the matched symbol's file. With
         // many commits over a hot file, that fan-out can be huge (a
         // single matched symbol against 60 historical hunks = 60 raw
-        // rows). The new SQL-side LIMIT (k * SYMBOL_LANE_OVERSAMPLE)
-        // bounds SQLite's temp B-tree fill, but recall MUST be
-        // unchanged because Rust's dedup-by-first-seen runs before
-        // truncation -- the oversample factor leaves enough rows.
+        // rows). The SQL-side LIMIT bounds distinct hunks, so recall
+        // MUST be unchanged.
         //
         // Setup: 60 commits each adding one hunk to src/hot.rs, plus
         // one head-symbol named `hot_symbol` in src/hot.rs. That gives
@@ -1124,19 +1122,18 @@ mod tests {
         // Issue #57 follow-up: the dual of the high-fan-out test above.
         // That test pinned one-symbol-many-hunks; this one pins
         // many-symbols-one-hunk. Both shapes can starve the lane after
-        // the SQL-side `LIMIT :k_oversample` was added.
+        // the SQL-side `LIMIT` was added.
         //
         // Failure mode: the lane joins fts_symbol_name to *every* hunk
         // in the matched symbol's file. If a single hot file holds many
         // head-symbols that all match the query (e.g. broad-prefix
         // searches against a Java class with 30 getters), the
         // joined row count is `n_matched_symbols * n_hunks_in_file` — and
-        // SQLite's `LIMIT :k_oversample` (= k * 10) bounds *that*, not
-        // distinct hunks. With k=2 and 30 symbols matching a single hunk
-        // in file A plus 1 symbol matching a single hunk in file B, the
-        // first 20 oversample rows are all from A's single hunk; the
-        // dedup-by-first-seen in Rust collapses them to one entry, and
-        // file B's hunk never makes it through the LIMIT.
+        // a `LIMIT` over raw rows bounds *that*, not distinct hunks. With
+        // k=2 and 30 symbols matching a single hunk in file A plus 1
+        // symbol matching a single hunk in file B, the first rows are all
+        // from A's single hunk; deduplicating them in Rust leaves one
+        // entry, and file B's hunk never makes it through the LIMIT.
         //
         // The fix groups by hunk_id at the SQL level so distinct-hunk
         // selection happens before LIMIT truncation.

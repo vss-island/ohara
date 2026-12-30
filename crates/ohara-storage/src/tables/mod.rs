@@ -5,6 +5,7 @@ pub mod embed_cache;
 pub mod explain;
 pub mod head_symbol_snapshot;
 pub mod hunk;
+pub(crate) mod hunk_hit;
 pub mod hunk_symbol;
 pub mod index_metadata;
 pub mod indexed_tip;
