@@ -97,6 +97,20 @@ impl RerankerChoice {
             RerankerChoice::BaseInt8 => INT8_RERANKER_ID,
         }
     }
+
+    /// Candidates scored per forward pass (see [`length_sorted_batches`]).
+    ///
+    /// The full-precision model masks padding out, so a candidate's score
+    /// does not depend on its batch and small batches are purely faster.
+    /// The INT8 export picks its quantization range per batch: a candidate's
+    /// score shifts with its neighbours, so it keeps scoring the whole pool
+    /// at once until a recall eval says otherwise.
+    fn batch_rows(self) -> usize {
+        match self {
+            RerankerChoice::Base => 2,
+            RerankerChoice::BaseInt8 => usize::MAX,
+        }
+    }
 }
 
 /// ONNX execution provider selector for the embedder + reranker.
@@ -266,6 +280,8 @@ pub struct FastEmbedReranker {
     // is not audited for concurrent use either way.
     model: Arc<Mutex<TextRerank>>,
     model_id: String,
+    /// Rows per forward pass; see [`RerankerChoice::batch_rows`].
+    batch_rows: usize,
 }
 
 impl FastEmbedReranker {
@@ -302,6 +318,7 @@ impl FastEmbedReranker {
                 Ok(Self {
                     model: Arc::new(Mutex::new(model)),
                     model_id: DEFAULT_RERANKER_ID.into(),
+                    batch_rows: choice.batch_rows(),
                 })
             }
             RerankerChoice::BaseInt8 => {
@@ -317,6 +334,7 @@ impl FastEmbedReranker {
                 Ok(Self {
                     model: Arc::new(Mutex::new(model)),
                     model_id: INT8_RERANKER_ID.into(),
+                    batch_rows: choice.batch_rows(),
                 })
             }
         }
@@ -333,7 +351,12 @@ impl FastEmbedReranker {
 /// built-in models, so a previously-fetched model is reused.
 fn download_int8_reranker() -> Result<UserDefinedRerankingModel> {
     use hf_hub::api::sync::ApiBuilder;
+    // The directory fastembed picks for its own models (`HF_HOME` wins).
+    let cache_dir = std::env::var_os("HF_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(crate::cache::cache_dir);
     let api = ApiBuilder::new()
+        .with_cache_dir(cache_dir)
         .with_progress(false)
         .build()
         .context("init hf-hub api for the INT8 reranker")?;
@@ -366,28 +389,44 @@ impl RerankProvider for FastEmbedReranker {
             return Ok(vec![]);
         }
         let model = self.model.clone();
+        let batch_rows = self.batch_rows;
         let query_owned = query.to_string();
         let docs: Vec<String> = candidates.iter().map(|s| s.to_string()).collect();
-        let n = docs.len();
         let join = tokio::task::spawn_blocking(move || {
             // fastembed 5.x's `TextRerank::rerank` is `&mut self`. See
             // FastEmbedProvider::embed_batch for the same pattern.
             let mut guard = model.blocking_lock();
-            // return_documents=false (we only need scores+indices),
-            // batch_size=None (use fastembed's default).
-            //
-            // Annotated as `Vec<&str>` because fastembed 5.x's `rerank`
-            // takes `impl AsRef<[S]>` where S is inferred from the query
-            // and document slice independently — the inner `.collect()`
-            // needs a concrete type to satisfy that bound.
-            let doc_refs: Vec<&str> = docs.iter().map(|s| s.as_str()).collect();
-            guard.rerank(query_owned.as_str(), doc_refs, false, None)
+            let mut scores = vec![0.0_f32; docs.len()];
+            for batch in length_sorted_batches(&docs, batch_rows) {
+                // Annotated as `Vec<&str>` because fastembed 5.x's `rerank`
+                // takes `impl AsRef<[S]>` where S is inferred from the query
+                // and document slice independently — the inner `.collect()`
+                // needs a concrete type to satisfy that bound.
+                let doc_refs: Vec<&str> = batch.iter().map(|&i| docs[i].as_str()).collect();
+                // return_documents=false: we only need scores + indices.
+                let results = guard.rerank(query_owned.as_str(), doc_refs, false, None)?;
+                for (&i, score) in batch.iter().zip(align_by_index(results, batch.len())) {
+                    scores[i] = score;
+                }
+            }
+            Ok::<_, fastembed::Error>(scores)
         })
         .await
         .map_err(|e| ohara_core::OhraError::Embedding(format!("join: {e}")))?;
-        let results = join.map_err(|e| ohara_core::OhraError::Embedding(e.to_string()))?;
-        Ok(align_by_index(results, n))
+        join.map_err(|e| ohara_core::OhraError::Embedding(e.to_string()))
     }
+}
+
+/// Split `docs` into batches of at most `rows` indices, shortest first.
+///
+/// ONNX pads every row of a batch to its longest one, and hunks range from
+/// a one-line change to the model's 512-token cap, so scoring the whole
+/// pool in one batch spends most of its time on padding. Grouping similar
+/// lengths avoids that. Byte length stands in for token count.
+fn length_sorted_batches(docs: &[String], rows: usize) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..docs.len()).collect();
+    order.sort_by_key(|&i| docs[i].len());
+    order.chunks(rows.max(1)).map(<[usize]>::to_vec).collect()
 }
 
 /// Reorder fastembed's score-descending `Vec<RerankResult>` so the output
@@ -429,6 +468,40 @@ mod tests {
             document: None,
             score,
             index,
+        }
+    }
+
+    #[test]
+    fn length_sorted_batches_groups_similar_lengths_and_keeps_every_index() {
+        let docs: Vec<String> = [900, 5, 800, 7, 6].iter().map(|n| "x".repeat(*n)).collect();
+        assert_eq!(
+            length_sorted_batches(&docs, 2),
+            vec![vec![1, 4], vec![3, 2], vec![0]]
+        );
+        assert!(length_sorted_batches(&[], 2).is_empty());
+        // The INT8 model's setting: one batch, whatever the pool size.
+        assert_eq!(length_sorted_batches(&docs, usize::MAX).len(), 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "downloads the reranker on first run; opt-in via `cargo test -- --include-ignored`"]
+    async fn batching_does_not_change_scores_or_their_order() {
+        // One candidate per call is the unbatched, unpadded reference.
+        let r =
+            FastEmbedReranker::with_provider_and_choice(EmbedProvider::Cpu, RerankerChoice::Base)
+                .unwrap();
+        let docs: Vec<String> = [40, 1, 12, 3, 25, 2, 7]
+            .iter()
+            .map(|n| "+    retry(attempt, backoff);\n".repeat(*n))
+            .collect();
+        let refs: Vec<&str> = docs.iter().map(String::as_str).collect();
+        let batched = r.rerank("retry with backoff", &refs).await.unwrap();
+        for (doc, score) in refs.iter().zip(&batched) {
+            let alone = r.rerank("retry with backoff", &[doc]).await.unwrap()[0];
+            assert!(
+                (alone - score).abs() < 1e-3,
+                "batched {score} vs alone {alone}"
+            );
         }
     }
 
