@@ -30,16 +30,49 @@ use ohara_core::query::CommitsBehind;
 use ohara_core::types::{CommitMeta, Hunk};
 use std::sync::{Arc, Mutex};
 
-/// Async [`CommitSource`] backed by a single shared `git2::Repository`.
+/// Idle `git2::Repository` handles for one path.
+///
+/// A handle can serve one thread at a time, so index workers sharing a
+/// single one would extract diffs strictly one after another. Each reader
+/// takes a handle, or opens one when none is idle, and hands it back; the
+/// pool therefore grows to the number of concurrent readers.
+struct RepositoryPool {
+    path: std::path::PathBuf,
+    idle: Mutex<Vec<git2::Repository>>,
+}
+
+impl RepositoryPool {
+    fn with<T>(
+        &self,
+        read: impl FnOnce(&git2::Repository) -> ohara_core::Result<T>,
+    ) -> ohara_core::Result<T> {
+        let pooled = self.idle().pop();
+        let repo = match pooled {
+            Some(repo) => repo,
+            None => git2::Repository::discover(&self.path)
+                .map_err(|e| ohara_core::OhraError::Git(format!("open repo: {e}")))?,
+        };
+        let out = read(&repo);
+        self.idle().push(repo);
+        out
+    }
+
+    /// The list is only ever pushed to and popped from, so it is intact
+    /// even if a thread panicked while holding the lock.
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<git2::Repository>> {
+        self.idle.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Async [`CommitSource`] backed by a pool of `git2::Repository` handles.
 ///
 /// libgit2 is fundamentally synchronous, so every method offloads its
-/// repo work to `tokio::task::spawn_blocking`. The `Repository` itself
-/// is held behind an `Arc<Mutex<…>>` because revwalk borrows mutably;
-/// methods that need a fresh revwalk open a new [`GitWalker`] instead
-/// of contending on the shared handle.
+/// repo work to `tokio::task::spawn_blocking`. Per-commit reads take a
+/// handle from the pool so parallel index workers do not wait for each
+/// other; history walks open a new [`GitWalker`].
 pub struct GitCommitSource {
     repo_path: std::path::PathBuf,
-    repo: Arc<Mutex<git2::Repository>>,
+    repos: Arc<RepositoryPool>,
 }
 
 impl GitCommitSource {
@@ -54,8 +87,11 @@ impl GitCommitSource {
         // Validate that walker can also open it (sanity check for a clean error path).
         let _ = GitWalker::open(&canonical)?;
         Ok(Self {
+            repos: Arc::new(RepositoryPool {
+                path: canonical.clone(),
+                idle: Mutex::new(vec![repo]),
+            }),
             repo_path: canonical,
-            repo: Arc::new(Mutex::new(repo)),
         })
     }
 
@@ -132,13 +168,12 @@ impl CommitSource for GitCommitSource {
     #[tracing::instrument(skip(self), fields(repo = %self.repo_path.display()))]
     async fn hunks_for_commit(&self, sha: &str) -> ohara_core::Result<Vec<Hunk>> {
         let sha = sha.to_string();
-        let repo = self.repo.clone();
-        tokio::task::spawn_blocking(move || -> ohara_core::Result<Vec<Hunk>> {
-            let guard = repo
-                .lock()
-                .map_err(|e| ohara_core::OhraError::Git(format!("repo lock poisoned: {e}")))?;
-            crate::diff::hunks_for_commit(&guard, &sha)
-                .map_err(|e| ohara_core::OhraError::Git(format!("hunks_for_commit: {e}")))
+        let repos = self.repos.clone();
+        tokio::task::spawn_blocking(move || {
+            repos.with(|repo| {
+                crate::diff::hunks_for_commit(repo, &sha)
+                    .map_err(|e| ohara_core::OhraError::Git(format!("hunks_for_commit: {e}")))
+            })
         })
         .await
         .map_err(|e| ohara_core::OhraError::Git(format!("hunks_for_commit: join: {e}")))?
@@ -154,55 +189,60 @@ impl CommitSource for GitCommitSource {
     async fn file_at_commit(&self, sha: &str, path: &str) -> ohara_core::Result<Option<String>> {
         let sha = sha.to_string();
         let path = path.to_string();
-        let repo = self.repo.clone();
-        tokio::task::spawn_blocking(move || -> ohara_core::Result<Option<String>> {
-            let guard = repo
-                .lock()
-                .map_err(|e| ohara_core::OhraError::Git(format!("repo lock poisoned: {e}")))?;
-            let oid = git2::Oid::from_str(&sha)
-                .map_err(|e| ohara_core::OhraError::Git(format!("parse oid {sha}: {e}")))?;
-            let commit = guard
-                .find_commit(oid)
-                .map_err(|e| ohara_core::OhraError::Git(format!("find commit {sha}: {e}")))?;
-            let tree = commit
-                .tree()
-                .map_err(|e| ohara_core::OhraError::Git(format!("tree for {sha}: {e}")))?;
-            // get_path returns Err for missing entries — treat that as
-            // "file not present at this commit" (Ok(None)) rather than
-            // bubbling.
-            let entry = match tree.get_path(std::path::Path::new(&path)) {
-                Ok(e) => e,
-                Err(_) => return Ok(None),
-            };
-            // Gitlinks (submodule pointers) reference a commit oid that
-            // lives in the submodule's repo, not ours. When the submodule
-            // isn't initialized that oid won't be in the local odb and
-            // to_object below would fail with Odb NotFound, aborting the
-            // whole index pass. Symbol attribution doesn't apply to
-            // submodule references anyway, so short-circuit to Ok(None).
-            if entry.kind() == Some(git2::ObjectType::Commit) {
-                return Ok(None);
-            }
-            let object = entry
-                .to_object(&guard)
-                .map_err(|e| ohara_core::OhraError::Git(format!("entry to_object: {e}")))?;
-            let blob = match object.into_blob() {
-                Ok(b) => b,
-                Err(_) => return Ok(None), // not a blob (symlink, etc.)
-            };
-            // Binary content -> None; symbol attribution is text-only.
-            match std::str::from_utf8(blob.content()) {
-                Ok(s) => Ok(Some(s.to_string())),
-                Err(_) => Ok(None),
-            }
-        })
-        .await
-        .map_err(|e| ohara_core::OhraError::Git(format!("file_at_commit: join: {e}")))?
+        let repos = self.repos.clone();
+        tokio::task::spawn_blocking(move || repos.with(|repo| read_blob_text(repo, &sha, &path)))
+            .await
+            .map_err(|e| ohara_core::OhraError::Git(format!("file_at_commit: join: {e}")))?
+    }
+}
+
+/// UTF-8 content of `path` at `sha`; see [`GitCommitSource`]'s
+/// `file_at_commit` for when it is `None`.
+fn read_blob_text(
+    repo: &git2::Repository,
+    sha: &str,
+    path: &str,
+) -> ohara_core::Result<Option<String>> {
+    let oid = git2::Oid::from_str(sha)
+        .map_err(|e| ohara_core::OhraError::Git(format!("parse oid {sha}: {e}")))?;
+    let commit = repo
+        .find_commit(oid)
+        .map_err(|e| ohara_core::OhraError::Git(format!("find commit {sha}: {e}")))?;
+    let tree = commit
+        .tree()
+        .map_err(|e| ohara_core::OhraError::Git(format!("tree for {sha}: {e}")))?;
+    // get_path returns Err for missing entries — treat that as
+    // "file not present at this commit" (Ok(None)) rather than
+    // bubbling.
+    let entry = match tree.get_path(std::path::Path::new(path)) {
+        Ok(e) => e,
+        Err(_) => return Ok(None),
+    };
+    // Gitlinks (submodule pointers) reference a commit oid that
+    // lives in the submodule's repo, not ours. When the submodule
+    // isn't initialized that oid won't be in the local odb and
+    // to_object below would fail with Odb NotFound, aborting the
+    // whole index pass. Symbol attribution doesn't apply to
+    // submodule references anyway, so short-circuit to Ok(None).
+    if entry.kind() == Some(git2::ObjectType::Commit) {
+        return Ok(None);
+    }
+    let object = entry
+        .to_object(repo)
+        .map_err(|e| ohara_core::OhraError::Git(format!("entry to_object: {e}")))?;
+    let blob = match object.into_blob() {
+        Ok(b) => b,
+        Err(_) => return Ok(None), // not a blob (symlink, etc.)
+    };
+    // Binary content -> None; symbol attribution is text-only.
+    match std::str::from_utf8(blob.content()) {
+        Ok(s) => Ok(Some(s.to_string())),
+        Err(_) => Ok(None),
     }
 }
 
 /// Adapter implementing the git-free `CommitsBehind` trait from
-/// `ohara-core`. Wraps `GitWalker::list_commits(...).len()`.
+/// `ohara-core`. Counts with [`GitWalker::count_commits_hiding`].
 pub struct GitCommitsBehind {
     repo_path: std::path::PathBuf,
 }
@@ -226,10 +266,13 @@ impl CommitsBehind for GitCommitsBehind {
         tokio::task::spawn_blocking(move || -> ohara_core::Result<u64> {
             let w = GitWalker::open(&path)
                 .map_err(|e| ohara_core::OhraError::Git(format!("count_since: open: {e}")))?;
-            let cs = w
-                .list_commits(since.as_deref())
-                .map_err(|e| ohara_core::OhraError::Git(format!("count_since: {e}")))?;
-            Ok(cs.len() as u64)
+            if let Some(s) = since.as_deref() {
+                // As in `list_commits`, a malformed watermark is an error.
+                git2::Oid::from_str(s)
+                    .map_err(|e| ohara_core::OhraError::Git(format!("count_since: {e}")))?;
+            }
+            w.count_commits_hiding(since.as_deref().as_slice())
+                .map_err(|e| ohara_core::OhraError::Git(format!("count_since: {e}")))
         })
         .await
         .map_err(|e| ohara_core::OhraError::Git(format!("count_since: join: {e}")))?
@@ -242,10 +285,8 @@ impl CommitsBehind for GitCommitsBehind {
             let w = GitWalker::open(&path)
                 .map_err(|e| ohara_core::OhraError::Git(format!("count_hiding: open: {e}")))?;
             let hide: Vec<&str> = hide.iter().map(String::as_str).collect();
-            let cs = w
-                .list_commits_hiding(&hide)
-                .map_err(|e| ohara_core::OhraError::Git(format!("count_hiding: {e}")))?;
-            Ok(cs.len() as u64)
+            w.count_commits_hiding(&hide)
+                .map_err(|e| ohara_core::OhraError::Git(format!("count_hiding: {e}")))
         })
         .await
         .map_err(|e| ohara_core::OhraError::Git(format!("count_hiding: join: {e}")))?
@@ -278,6 +319,36 @@ mod tests {
             .commit(Some("HEAD"), &sig, &sig, "add submodule", &tree, &[])
             .unwrap();
         oid.to_string()
+    }
+
+    /// While one reader holds a handle another must still get in; with a
+    /// single shared handle the inner read would deadlock.
+    #[test]
+    fn pool_serves_a_second_reader_while_the_first_is_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = init_repo_with_uninitialized_gitlink(dir.path());
+        let src = GitCommitSource::open(dir.path()).unwrap();
+        let find = |repo: &Repository| Ok(repo.revparse_single(&sha).unwrap().id());
+        let (outer, inner) = src
+            .repos
+            .with(|repo| Ok((find(repo)?, src.repos.with(find)?)))
+            .unwrap();
+        assert_eq!(outer, inner);
+        assert_eq!(src.repos.idle().len(), 2, "both handles are kept for reuse");
+        src.repos.with(find).unwrap();
+        assert_eq!(src.repos.idle().len(), 2, "an idle handle is reused");
+    }
+
+    #[tokio::test]
+    async fn commits_behind_counts_what_the_walk_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = init_repo_with_uninitialized_gitlink(dir.path());
+        let behind = GitCommitsBehind::open(dir.path()).unwrap();
+        assert_eq!(behind.count_since(None).await.unwrap(), 1);
+        assert_eq!(behind.count_since(Some(&sha)).await.unwrap(), 0);
+        assert_eq!(behind.count_hiding(&[]).await.unwrap(), 1);
+        assert_eq!(behind.count_hiding(&[sha]).await.unwrap(), 0);
+        assert!(behind.count_since(Some("not-an-oid")).await.is_err());
     }
 
     /// Reproduces the questdb failure: indexing aborts with

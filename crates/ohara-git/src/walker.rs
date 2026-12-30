@@ -23,13 +23,19 @@ impl GitWalker {
     /// Used for `RepoId::from_parts` — chosen over author-time-oldest because
     /// rebases and grafted histories can rewrite author dates, while the
     /// first-parent topological root is stable across those operations.
+    ///
+    /// Every command resolves this, so it uses a revwalk: that parses only
+    /// parents and dates, and reads git's commit-graph file when there is one.
     pub fn first_commit_sha(&self) -> Result<String> {
         let head = self.repo.head().context("HEAD missing")?;
-        let mut commit = head.peel_to_commit().context("HEAD is not a commit")?;
-        while commit.parent_count() > 0 {
-            commit = commit.parent(0).context("first-parent walk failed")?;
+        let mut root = head.peel_to_commit().context("HEAD is not a commit")?.id();
+        let mut walk = self.repo.revwalk()?;
+        walk.simplify_first_parent()?;
+        walk.push(root)?;
+        for oid in walk {
+            root = oid.context("first-parent walk failed")?;
         }
-        Ok(commit.id().to_string())
+        Ok(root.to_string())
     }
 
     /// SHA at the tip of the current branch. O(1) — does not walk history.
@@ -93,8 +99,33 @@ impl GitWalker {
         self.walk_hiding(walk, hide)
     }
 
+    /// Number of commits [`Self::list_commits_hiding`] would return, without
+    /// loading them.
+    pub fn count_commits_hiding(&self, hide: &[&str]) -> Result<u64> {
+        let mut walk = self.repo.revwalk()?;
+        walk.push_head()?;
+        self.hide_known(&mut walk, hide)?;
+        let mut count = 0u64;
+        for oid in walk {
+            oid?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
     fn walk_hiding(&self, mut walk: git2::Revwalk<'_>, hide: &[&str]) -> Result<Vec<CommitMeta>> {
         walk.set_sorting(Sort::TOPOLOGICAL | Sort::REVERSE)?;
+        self.hide_known(&mut walk, hide)?;
+        let mut out = Vec::new();
+        for oid in walk {
+            let c = self.repo.find_commit(oid?)?;
+            out.push(commit_meta(&c));
+        }
+        Ok(out)
+    }
+
+    /// Hide every entry of `hide` that names a commit this repository has.
+    fn hide_known(&self, walk: &mut git2::Revwalk<'_>, hide: &[&str]) -> Result<()> {
         for s in hide {
             let Ok(oid) = git2::Oid::from_str(s) else {
                 continue;
@@ -104,12 +135,7 @@ impl GitWalker {
             }
             walk.hide(oid)?;
         }
-        let mut out = Vec::new();
-        for oid in walk {
-            let c = self.repo.find_commit(oid?)?;
-            out.push(commit_meta(&c));
-        }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -286,6 +312,23 @@ mod tests {
             cs[1].parent_sha.is_some(),
             "non-root commit should have a parent"
         );
+    }
+
+    #[test]
+    fn first_commit_sha_ignores_the_root_of_a_merged_unrelated_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init_repo_with_commits(dir.path(), &["root", "second"]);
+        // Older than the main root, so date order alone would pick it.
+        let sig = Signature::new("a", "a@a", &git2::Time::new(1, 0)).unwrap();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        let tree = head.tree().unwrap();
+        let other = repo.commit(None, &sig, &sig, "other", &tree, &[]).unwrap();
+        let other = repo.find_commit(other).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "merge", &tree, &[&head, &other])
+            .unwrap();
+        let w = GitWalker::open(dir.path()).unwrap();
+        let root = head.parent_id(0).unwrap().to_string();
+        assert_eq!(w.first_commit_sha().unwrap(), root);
     }
 
     /// c1 -> c2 -> c3 on main, `feat` branched from c2 with f1, HEAD on feat.
