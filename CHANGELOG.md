@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Faster on repositories with a long history.** Checking which search
+  hits a worktree can see takes one pass over the history instead of one per
+  commit. Index workers read diffs in parallel instead of waiting on one
+  shared repository handle. Full-text searches rank matches before
+  loading their diffs, so common terms no longer read most of the index.
+  Counting unindexed commits no longer loads them.
 - **Storing a commit no longer slows down as the index grows.** Every new
   commit ran deletes that scanned the full-text tables, which made a full
   index pass quadratic. New commits now skip them.

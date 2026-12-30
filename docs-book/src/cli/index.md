@@ -109,6 +109,22 @@ ohara index --resources conservative
 ohara index --resources aggressive --commit-batch 1024   # explicit flag still wins
 ```
 
+## Repositories with a long history
+
+With tens of thousands of commits or more, write git's commit-graph file
+in the format ohara's git library can read. Finding the repository's
+index, counting unindexed commits and filtering results per worktree then
+read that file instead of unpacking commits one by one:
+
+```sh
+git config commitGraph.generationVersion 1
+git commit-graph write --reachable
+```
+
+This is optional and does not change any result. Git's default format
+(version 2) and split commit-graph chains are ignored by ohara, which then
+falls back to reading the commits themselves.
+
 ## Worktrees
 
 A git clone and all of its linked worktrees (`git worktree add`) share
