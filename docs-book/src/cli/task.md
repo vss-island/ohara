@@ -65,8 +65,8 @@ workflow is `research`: with nothing to run, nothing could verify the
 work. Supply scripts with `--edit`.
 
 Approval also protects the files the scripts run: every tracked file a
-script names (`python check_totals.py`, `./scripts/check.sh`, the value of
-`--manifest-path=sub/Cargo.toml`) is added to the frozen contract's
+script names (`python check_totals.py`, `./scripts/check.sh`, `bash check`,
+the value of `--manifest-path=sub/Cargo.toml`) is added to the frozen contract's
 `protected_paths`, so a builder cannot pass a check by rewriting it. Names
 are protected literally (`check[ab].py` protects only that file). A tracked
 symlink protects its target too. Approval fails, naming the file, when a
@@ -291,9 +291,9 @@ hands back. Everything it writes lands under `$OHARA_HOME/tasks/<ID>/`:
 
 Nothing leaves your machine unless the task was created with `--push`. Then
 hand-back pushes each increment branch to `origin` and opens a draft PR,
-provided `origin` is on github.com, `git` and `gh` credentials work, and
-the task's base commit is already on `origin` (some remote-tracking branch
-`origin/…` contains it). The PRs are stacked: the first targets the remote
+provided `origin` (its push URLs included) is on github.com, `git` and
+`gh` credentials work, and the task's base commit is already on
+`origin` (some remote-tracking branch `origin/…` contains it). The PRs are stacked: the first targets the remote
 branch holding the base (the upstream of the branch you created the task
 from, else the repository's default branch), each later one the previous
 increment. If the base is not on `origin`, pushing increment 1 would also
