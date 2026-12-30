@@ -33,12 +33,8 @@ fn visible_blocking(path: &Path, head: &str, commits: &[String]) -> Result<Vec<b
         .map(|oid| oid.filter(|oid| repo.find_commit(*oid).is_ok()))
         .collect();
     let known: Vec<git2::Oid> = asked.iter().flatten().copied().collect();
-    let mut invisible = HashSet::new();
-    for oid in maybe_unreached(&repo, &[head_oid], &known)? {
-        if !repo.graph_descendant_of(head_oid, oid)? {
-            invisible.insert(oid);
-        }
-    }
+    let suspects = maybe_unreached(&repo, &[head_oid], &known)?;
+    let invisible = confirm_unreached(&repo, &[head_oid], suspects)?;
     Ok(asked
         .into_iter()
         .map(|oid| oid.is_some_and(|oid| !invisible.contains(&oid)))
@@ -56,7 +52,7 @@ fn visible_blocking(path: &Path, head: &str, commits: &[String]) -> Result<Vec<b
 ///
 /// A commit left out is certainly reached. libgit2 stops hiding based on
 /// commit dates, though, so when dates run backwards along the history a
-/// returned commit may still be reached: callers confirm the (few) results.
+/// returned commit may still be reached: callers pass the result to [`confirm_unreached`].
 fn maybe_unreached(
     repo: &git2::Repository,
     roots: &[git2::Oid],
@@ -84,6 +80,30 @@ fn maybe_unreached(
         }
     }
     Ok(unreached)
+}
+
+/// The members of `suspects` that no commit in `roots` reaches. A plain walk
+/// from the roots, which ignores dates. It is one pass over their history
+/// however many suspects there are: on an old branch most hits are suspects.
+fn confirm_unreached(
+    repo: &git2::Repository,
+    roots: &[git2::Oid],
+    mut suspects: HashSet<git2::Oid>,
+) -> Result<HashSet<git2::Oid>> {
+    if suspects.is_empty() {
+        return Ok(suspects);
+    }
+    let mut walk = repo.revwalk()?;
+    for root in roots {
+        walk.push(*root)?;
+    }
+    for oid in walk {
+        suspects.remove(&oid?);
+        if suspects.is_empty() {
+            break;
+        }
+    }
+    Ok(suspects)
 }
 
 #[async_trait::async_trait]
@@ -147,22 +167,8 @@ pub fn any_unreachable(path: &Path, commits: &[CommitSha]) -> Result<bool> {
         asked.push(oid);
     }
     let roots = liveness_roots(&main)?;
-    let mut missing = maybe_unreached(&main, &roots, &asked)?;
-    if missing.is_empty() {
-        return Ok(false);
-    }
-    // Confirm with a plain walk from every root, which ignores dates.
-    let mut walk = main.revwalk()?;
-    for root in roots {
-        walk.push(root)?;
-    }
-    for oid in walk {
-        missing.remove(&oid?);
-        if missing.is_empty() {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    let suspects = maybe_unreached(&main, &roots, &asked)?;
+    Ok(!confirm_unreached(&main, &roots, suspects)?.is_empty())
 }
 
 /// Commits every ref, the main HEAD and every worktree HEAD point at.

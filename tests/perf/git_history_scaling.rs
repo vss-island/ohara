@@ -93,6 +93,20 @@ async fn git_history_scaling() {
     );
     report("visible", start, &format!("asked={}", asked.len()));
 
+    // An old checkout, as on a release branch: most hits are newer than it.
+    let old_head = &asked[asked.len() / 5];
+    for count in [1, 5, 20, asked.len()] {
+        let newest = &asked[asked.len() - count..];
+        let start = Instant::now();
+        let seen = oracle.visible(old_head, newest).await.expect("visible");
+        let hidden = seen.iter().filter(|v| !**v).count();
+        report(
+            "visible_from_old_head",
+            start,
+            &format!("asked={count} hidden={hidden}"),
+        );
+    }
+
     let step = (commits.len() / DIFF_COMMITS).max(1);
     let shas: Vec<String> = commits
         .iter()
