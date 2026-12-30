@@ -109,7 +109,7 @@ pub(crate) fn apply_pragmas(c: &Connection) -> Result<()> {
         "PRAGMA busy_timeout=30000;
          PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
-         PRAGMA mmap_size=268435456;
+         PRAGMA mmap_size=2147418112;
          PRAGMA cache_size=-64000;
          PRAGMA temp_store=MEMORY;
          PRAGMA foreign_keys=ON;",

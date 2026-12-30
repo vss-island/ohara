@@ -10,7 +10,7 @@ linear-blend formula was deleted in the same release.
 ```
 find_pattern(query, k=5)
     │
-    ├─► vector top-100         (sqlite-vec on vec_hunk, BGE-small)
+    ├─► vector top-100         (8-bit scan + exact rank, BGE-small)
     ├─► FTS5 hunk-text top-100 (BM25 on hunk body)
     └─► FTS5 symbol-name top-100 (BM25 on tree-sitter symbol names)
     │
@@ -32,7 +32,8 @@ Recency tie-break → top-K → response
 Dispatched in parallel via `tokio::join!` from the `Retriever`:
 
 - **Vector KNN.** Embed the query with BGE-small (384-dim), then run
-  a `sqlite-vec` k-NN search against the `vec_hunk` table. Top-100.
+  a k-NN search over the stored embeddings: a scan of their 8-bit copies
+  (`hunk_vector_i8`), then exact ranking against `vec_hunk`. Top-100.
 - **BM25 hunk-text.** FTS5 BM25 over `fts_hunk_text(content)` —
   raw diff body. Top-100.
 - **BM25 symbol-name.** FTS5 BM25 over

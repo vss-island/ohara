@@ -8,22 +8,11 @@
 
 use anyhow::Result;
 use ohara_core::storage::HunkHit;
-use ohara_core::types::{CommitMeta, Hunk, Symbol, SymbolKind};
+use ohara_core::types::{Symbol, SymbolKind};
 use rusqlite::{params, Connection};
 
-use crate::codec::row_codec::{str_to_change_kind, upsert_file_path};
-
-/// Oversample factor for the BM25-by-symbol-name lane's `LIMIT` (issue #57).
-///
-/// The lane joins `fts_symbol_name` to every hunk that ever touched the
-/// matched symbol's file, so one matched symbol can fan out to hundreds
-/// of rows on hot files. The SQL picks the per-hunk best BM25 via
-/// `ROW_NUMBER() OVER (PARTITION BY h.id ...)` so distinct-hunk
-/// selection happens at the SQL level and LIMIT bounds distinct hunks
-/// rather than fan-out rows; we still oversample by 10×
-/// as defence-in-depth so the optional Rust-side dedup has slack if a
-/// future schema change reintroduces duplicates upstream of LIMIT.
-pub(crate) const SYMBOL_LANE_OVERSAMPLE: i64 = 10;
+use crate::codec::row_codec::upsert_file_path;
+use crate::tables::hunk_hit::{bm25_similarity, ranked_hits, HitFilter};
 
 /// Persist a single `Symbol` to the `symbol` table and mirror it into
 /// the `fts_symbol_name` virtual table. Caller owns the transaction.
@@ -100,16 +89,9 @@ pub fn names(c: &mut Connection) -> Result<Vec<String>> {
     Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
 }
 
-/// BM25 over `fts_symbol_name`, joined to the touched-file's hunk +
-/// commit metadata so we return the same `HunkHit` shape as the dense
-/// vector lane. SQLite's `bm25(<table>)` function only resolves inside
-/// a query that *directly* targets the FTS5 virtual table (otherwise
-/// SQLite errors with "unable to use function bm25 in the requested
-/// context"), so we compute the per-symbol score in a CTE that targets
-/// `fts_symbol_name` directly, then aggregate `MIN(rank_score)` per
-/// `hunk.id` in a second CTE. `LIMIT :k_oversample` then bounds
-/// **distinct hunks**, not the raw join fan-out — the regression that
-/// the LIMIT-only fix in #57 didn't cover.
+/// BM25 over `fts_symbol_name`, joined to every hunk that touched the
+/// matched symbol's file, so we return the same `HunkHit` shape as the
+/// dense vector lane.
 pub fn bm25_by_name(
     c: &Connection,
     query: &str,
@@ -120,55 +102,26 @@ pub fn bm25_by_name(
     let Some(match_query) = crate::tables::hunk::fts5_match_query(query) else {
         return Ok(Vec::new());
     };
-    let sql = build_bm25_sql(language, since_unix);
-    // The SQL keeps row 1 per hunk (window function), so LIMIT now bounds
-    // distinct hunks. We still oversample by `SYMBOL_LANE_OVERSAMPLE` as
-    // defence-in-depth for the Rust-side dedup below. Cast through i64
-    // so u8::MAX * 10 (= 2550) cannot wrap.
-    let k_oversample: i64 = i64::from(k) * SYMBOL_LANE_OVERSAMPLE;
-
-    let mut binds: Vec<(&str, Box<dyn rusqlite::ToSql>)> = Vec::new();
-    binds.push((":query", Box::new(match_query)));
-    if let Some(lang) = language {
-        binds.push((":lang", Box::new(lang.to_string())));
-    }
-    if let Some(ts) = since_unix {
-        binds.push((":ts", Box::new(ts)));
-    }
-    binds.push((":k_oversample", Box::new(k_oversample)));
-
-    let mut stmt = c.prepare(&sql)?;
-    let bind_refs: Vec<(&str, &dyn rusqlite::ToSql)> = binds
-        .iter()
-        .map(|(k, v)| (*k, v.as_ref() as &dyn rusqlite::ToSql))
-        .collect();
-
-    let rows = stmt.query_map(bind_refs.as_slice(), row_to_hit)?;
-    // The CTE's `WHERE rn = 1` (over `ROW_NUMBER() PARTITION BY h.id`)
-    // already guarantees one row per hunk, so this dedup pass is now
-    // defence-in-depth: it survives a future refactor that reintroduces
-    // duplicates above LIMIT (e.g. dropping the window function) without
-    // silently violating the one-hunk-per-row contract this lane's
-    // callers depend on. Cheap (HashSet over up to k_oversample i64s)
-    // so we keep it.
-    let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for r in rows {
-        let hit = r?;
-        if seen.insert(hit.hunk_id) {
-            out.push(hit);
-            if out.len() == k as usize {
-                break;
-            }
-        }
-    }
-    Ok(out)
+    let filter = HitFilter {
+        language,
+        since_unix,
+    };
+    let ranked_sql = build_ranked_sql(filter);
+    ranked_hits(
+        c,
+        &ranked_sql,
+        &[(":query", &match_query)],
+        k,
+        filter,
+        bm25_similarity,
+    )
 }
 
-/// Build the BM25-by-symbol-name SQL string. Extracted so unit tests can
-/// pin invariants of the query (LIMIT clause, clause ordering, the
-/// `PARTITION BY h.id` that guarantees distinct-hunk semantics) without
-/// having to construct an FTS5 fixture for every assertion.
+/// Build the ranking half of the BM25-by-symbol-name lane. Extracted so
+/// unit tests can pin invariants of the query (LIMIT clause, clause
+/// ordering, the `PARTITION BY h.id` that guarantees distinct-hunk
+/// semantics) without having to construct an FTS5 fixture for every
+/// assertion.
 ///
 /// SQLite's `bm25()` carries a hard restriction: it errors with "unable
 /// to use function bm25 in the requested context" if its return value
@@ -184,15 +137,13 @@ pub fn bm25_by_name(
 ///   2. `per_hunk` — `JOIN hunk h ON h.file_path_id = ...`, expose
 ///      `ROW_NUMBER() OVER (PARTITION BY h.id ORDER BY rank_score ASC)`.
 ///      Row 1 of every partition is the best-scoring symbol for that
-///      hunk.
-///   3. Outer `SELECT ... WHERE rn = 1 ORDER BY rank_score ASC LIMIT
-///      :k_oversample` — distinct-by-hunk, sorted, truncated. LIMIT
-///      now bounds distinct hunks, not raw fan-out rows, so neither
-///      one-symbol-many-hunks nor many-symbols-one-hunk starves the
-///      lane of distinct hits up to `k * SYMBOL_LANE_OVERSAMPLE`.
-pub(crate) fn build_bm25_sql(language: Option<&str>, since_unix: Option<i64>) -> String {
-    let lang_filter = language.map(|_| "AND fp.language = :lang").unwrap_or("");
-    let ts_filter = since_unix.map(|_| "AND cr.ts >= :ts").unwrap_or("");
+///      hunk. Only ids and scores: one symbol of a hot file fans out to
+///      every hunk in that file's history.
+///   3. Outer `SELECT ... WHERE rn = 1 ORDER BY rank_score ASC LIMIT :k`
+///      — distinct by hunk, sorted, truncated. LIMIT bounds distinct
+///      hunks, not raw fan-out rows (issue #57).
+fn build_ranked_sql(filter: HitFilter<'_>) -> String {
+    let (joins, conditions) = (filter.joins(), filter.conditions());
     format!(
         "WITH per_symbol AS (
              SELECT sym.file_path_id AS file_path_id,
@@ -203,77 +154,21 @@ pub(crate) fn build_bm25_sql(language: Option<&str>, since_unix: Option<i64>) ->
          ),
          per_hunk AS (
              SELECT h.id AS hunk_id,
-                    h.commit_sha AS commit_sha,
-                    fp.path AS path,
-                    fp.language AS language,
-                    h.change_kind AS change_kind,
-                    h.diff_text AS diff_text,
-                    cr.parent_sha AS parent_sha,
-                    cr.is_merge AS is_merge,
-                    cr.author AS author,
-                    cr.ts AS ts,
-                    cr.message AS message,
                     per_symbol.rank_score AS rank_score,
                     ROW_NUMBER() OVER (
                         PARTITION BY h.id ORDER BY per_symbol.rank_score ASC
                     ) AS rn
              FROM per_symbol
              JOIN hunk h ON h.file_path_id = per_symbol.file_path_id
-             JOIN file_path fp ON fp.id = h.file_path_id
-             JOIN commit_record cr ON cr.sha = h.commit_sha
-             WHERE 1=1 {ts_filter} {lang_filter}
+             {joins}
+             WHERE 1=1 {conditions}
          )
-         SELECT hunk_id, commit_sha, path, language, change_kind, diff_text,
-                parent_sha, is_merge, author, ts, message, rank_score
+         SELECT hunk_id, rank_score, 0 AS tie
          FROM per_hunk
          WHERE rn = 1
-         ORDER BY rank_score ASC
-         LIMIT :k_oversample"
+         ORDER BY rank_score ASC, hunk_id ASC
+         LIMIT :k"
     )
-}
-
-fn row_to_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<HunkHit> {
-    let hunk_id: i64 = row.get(0)?;
-    let commit_sha: String = row.get(1)?;
-    let file_path: String = row.get(2)?;
-    let language: Option<String> = row.get(3)?;
-    let change_kind_s: String = row.get(4)?;
-    let diff_text: String = row.get(5)?;
-    let parent_sha: Option<String> = row.get(6)?;
-    let is_merge: i64 = row.get(7)?;
-    let author: Option<String> = row.get(8)?;
-    let ts: i64 = row.get(9)?;
-    let message: String = row.get(10)?;
-    let rank_score: f64 = row.get(11)?;
-
-    let change_kind = str_to_change_kind(&change_kind_s).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, e.into())
-    })?;
-    let hunk = Hunk {
-        commit_sha: commit_sha.clone(),
-        file_path,
-        language,
-        change_kind,
-        diff_text,
-    };
-    let commit = CommitMeta {
-        commit_sha,
-        parent_sha,
-        is_merge: is_merge != 0,
-        author,
-        ts,
-        message,
-    };
-    // SQLite's bm25(<table>) returns negative numbers; -rank_score is positive
-    // for a real hit. Map to the `1.0 / (1.0 + (-bm25_raw))` convention so
-    // higher = better, matching `knn`'s similarity output.
-    let similarity = 1.0 / (1.0 + (-rank_score) as f32);
-    Ok(HunkHit {
-        hunk_id,
-        hunk,
-        commit,
-        similarity,
-    })
 }
 
 fn symbol_kind_to_str(k: &SymbolKind) -> &'static str {
@@ -289,6 +184,11 @@ fn symbol_kind_to_str(k: &SymbolKind) -> &'static str {
 mod tests {
     use super::*;
 
+    const UNFILTERED: HitFilter<'static> = HitFilter {
+        language: None,
+        since_unix: None,
+    };
+
     /// Issue #57: the BM25-by-symbol-name SQL **MUST** carry a `LIMIT`
     /// clause. Without it, SQLite's `TEMP B-TREE FOR ORDER BY`
     /// materialises the full hunk-fan-out before Rust's
@@ -297,7 +197,7 @@ mod tests {
     /// test catches future edits that drop the bound.
     #[test]
     fn bm25_sql_contains_limit_clause() {
-        let sql = build_bm25_sql(None, None);
+        let sql = build_ranked_sql(UNFILTERED);
         assert!(
             sql.contains("LIMIT"),
             "BM25-by-symbol-name SQL must include a LIMIT clause to bound \
@@ -311,7 +211,7 @@ mod tests {
     /// can't accidentally swap them.
     #[test]
     fn bm25_sql_orders_before_limit() {
-        let sql = build_bm25_sql(None, None);
+        let sql = build_ranked_sql(UNFILTERED);
         let order_idx = sql.find("ORDER BY").expect("SQL contains ORDER BY clause");
         let limit_idx = sql.find("LIMIT").expect("SQL contains LIMIT clause");
         assert!(
@@ -328,12 +228,12 @@ mod tests {
     /// window with a `WHERE rn = 1` filter — equivalent to MIN-by-hunk
     /// without invoking an aggregate over `bm25()`. Without this
     /// distinct-by-SQL step, the LIMIT clause bounds raw join fan-out:
-    /// many symbols matching the same hunk consume oversample rows
+    /// many symbols matching the same hunk take LIMIT rows
     /// ahead of genuinely distinct hunks, and the lane silently
     /// returns fewer distinct hits than `k`.
     #[test]
     fn bm25_sql_partitions_distinct_by_hunk_id() {
-        let sql = build_bm25_sql(None, None);
+        let sql = build_ranked_sql(UNFILTERED);
         assert!(
             sql.contains("PARTITION BY h.id"),
             "BM25-by-symbol-name SQL must select one row per hunk via \

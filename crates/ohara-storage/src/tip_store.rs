@@ -322,13 +322,14 @@ mod tests {
         s.put_hunks(id, &[h]).await.unwrap();
     }
 
-    const PRUNED_TABLES: [&str; 8] = [
+    const PRUNED_TABLES: [&str; 9] = [
         "commit_record",
         "vec_commit",
         "fts_commit",
         "hunk",
         "hunk_symbol",
         "vec_hunk",
+        "hunk_vector_i8",
         "fts_hunk_text",
         "fts_hunk_semantic",
     ];

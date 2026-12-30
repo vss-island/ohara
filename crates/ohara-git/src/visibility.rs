@@ -26,19 +26,84 @@ fn visible_blocking(path: &Path, head: &str, commits: &[String]) -> Result<Vec<b
     let head_oid = git2::Oid::from_str(head)?;
     repo.find_commit(head_oid)
         .map_err(|e| anyhow!("head {head} not found: {e:#}"))?;
-    let mut out = Vec::with_capacity(commits.len());
-    for c in commits {
-        let Ok(oid) = git2::Oid::from_str(c) else {
-            out.push(false);
-            continue;
-        };
-        if repo.find_commit(oid).is_err() {
-            out.push(false);
-            continue;
-        }
-        out.push(oid == head_oid || repo.graph_descendant_of(head_oid, oid)?);
+    // `None`: not an oid, or not a commit this repository has.
+    let asked: Vec<Option<git2::Oid>> = commits
+        .iter()
+        .map(|c| git2::Oid::from_str(c).ok())
+        .map(|oid| oid.filter(|oid| repo.find_commit(*oid).is_ok()))
+        .collect();
+    let known: Vec<git2::Oid> = asked.iter().flatten().copied().collect();
+    let suspects = maybe_unreached(&repo, &[head_oid], &known)?;
+    let invisible = confirm_unreached(&repo, &[head_oid], suspects)?;
+    Ok(asked
+        .into_iter()
+        .map(|oid| oid.is_some_and(|oid| !invisible.contains(&oid)))
+        .collect())
+}
+
+/// The members of `commits` that no commit in `roots` seems to reach. All
+/// of them must exist in `repo`.
+///
+/// One walk answers for the whole batch: it starts at `commits` and hides
+/// everything `roots` reach, so what it yields is the history of `commits`
+/// outside `roots`. Asking per commit (`graph_descendant_of`) walks from
+/// the root down to that commit each time, which for a page of search hits
+/// costs hundreds of passes over the history.
+///
+/// A commit left out is certainly reached. libgit2 stops hiding based on
+/// commit dates, though, so when dates run backwards along the history a
+/// returned commit may still be reached: callers pass the result to [`confirm_unreached`].
+fn maybe_unreached(
+    repo: &git2::Repository,
+    roots: &[git2::Oid],
+    commits: &[git2::Oid],
+) -> Result<HashSet<git2::Oid>> {
+    let mut remaining: HashSet<git2::Oid> = commits.iter().copied().collect();
+    let mut unreached = HashSet::new();
+    if remaining.is_empty() {
+        return Ok(unreached);
     }
-    Ok(out)
+    let mut walk = repo.revwalk()?;
+    for oid in &remaining {
+        walk.push(*oid)?;
+    }
+    for root in roots {
+        walk.hide(*root)?;
+    }
+    for oid in walk {
+        let oid = oid?;
+        if remaining.remove(&oid) {
+            unreached.insert(oid);
+        }
+        if remaining.is_empty() {
+            break;
+        }
+    }
+    Ok(unreached)
+}
+
+/// The members of `suspects` that no commit in `roots` reaches. A plain walk
+/// from the roots, which ignores dates. It is one pass over their history
+/// however many suspects there are: on an old branch most hits are suspects.
+fn confirm_unreached(
+    repo: &git2::Repository,
+    roots: &[git2::Oid],
+    mut suspects: HashSet<git2::Oid>,
+) -> Result<HashSet<git2::Oid>> {
+    if suspects.is_empty() {
+        return Ok(suspects);
+    }
+    let mut walk = repo.revwalk()?;
+    for root in roots {
+        walk.push(*root)?;
+    }
+    for oid in walk {
+        suspects.remove(&oid?);
+        if suspects.is_empty() {
+            break;
+        }
+    }
+    Ok(suspects)
 }
 
 #[async_trait::async_trait]
@@ -84,36 +149,26 @@ pub fn reachable_commit_shas(path: &Path) -> Result<HashSet<String>> {
 /// True when at least one of `commits` is reached by no ref (`refs/*`), no
 /// main HEAD and no worktree HEAD — the same roots as
 /// [`reachable_commit_shas`]. A commit the repository does not have counts
-/// as unreachable. Checks each commit by ancestry against the roots and
-/// stops at the first unreachable one, so it is much cheaper than listing
-/// every reachable commit. Errors mean "unknown"; callers deciding whether
-/// to prune should treat them as `true` (prune itself fails closed).
+/// as unreachable. Walks only the part of history needed to place
+/// `commits`, so it is cheaper than listing every reachable commit. Errors
+/// mean "unknown"; callers deciding whether to prune should treat them as
+/// `true` (prune itself fails closed).
 pub fn any_unreachable(path: &Path, commits: &[CommitSha]) -> Result<bool> {
     if commits.is_empty() {
         return Ok(false);
     }
     let main = main_repo(path)?;
-    let roots = liveness_roots(&main)?;
+    let mut asked = Vec::with_capacity(commits.len());
     for c in commits {
         let oid = git2::Oid::from_str(c.as_str())?;
         if main.find_commit(oid).is_err() {
             return Ok(true);
         }
-        if !reached_by_any(&main, &roots, oid)? {
-            return Ok(true);
-        }
+        asked.push(oid);
     }
-    Ok(false)
-}
-
-/// Whether `oid` is one of `roots` or an ancestor of one.
-fn reached_by_any(repo: &git2::Repository, roots: &[git2::Oid], oid: git2::Oid) -> Result<bool> {
-    for root in roots {
-        if *root == oid || repo.graph_descendant_of(*root, oid)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let roots = liveness_roots(&main)?;
+    let suspects = maybe_unreached(&main, &roots, &asked)?;
+    Ok(!confirm_unreached(&main, &roots, suspects)?.is_empty())
 }
 
 /// Commits every ref, the main HEAD and every worktree HEAD point at.
@@ -380,5 +435,77 @@ mod tests {
             .delete()
             .unwrap();
         assert!(any_unreachable(path, &[sha(fx.f1)]).unwrap());
+    }
+
+    /// Compare the batched checks with a plain parent traversal on random
+    /// merge-heavy histories whose commit dates are in no useful order.
+    #[test]
+    fn visibility_matches_a_plain_traversal_whatever_the_dates() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let pick = |seed: u64, salt: &str, i: usize, below: usize| {
+            let mut h = DefaultHasher::new();
+            (seed, salt, i).hash(&mut h);
+            (h.finish() % below as u64) as usize
+        };
+        for seed in 0..4u64 {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = git2::Repository::init(dir.path()).unwrap();
+            let tree_id = repo.treebuilder(None).unwrap().write().unwrap();
+            let tree = repo.find_tree(tree_id).unwrap();
+            let mut oids: Vec<git2::Oid> = Vec::new();
+            let mut ancestors: Vec<HashSet<usize>> = Vec::new();
+            for i in 0..60usize {
+                let mut parents: Vec<usize> = Vec::new();
+                if i > 0 {
+                    parents.push(i - 1 - pick(seed, "near", i, i.min(4)));
+                    if pick(seed, "merge", i, 3) == 0 {
+                        parents.push(pick(seed, "far", i, i));
+                    }
+                    parents.dedup();
+                }
+                let when = git2::Time::new(1 + pick(seed, "date", i, 1_000_000) as i64, 0);
+                let sig = git2::Signature::new("a", "a@a", &when).unwrap();
+                let commits: Vec<git2::Commit> = parents
+                    .iter()
+                    .map(|p| repo.find_commit(oids[*p]).unwrap())
+                    .collect();
+                let refs: Vec<&git2::Commit> = commits.iter().collect();
+                oids.push(
+                    repo.commit(None, &sig, &sig, &format!("c{i}"), &tree, &refs)
+                        .unwrap(),
+                );
+                let mut reached: HashSet<usize> = HashSet::from([i]);
+                for p in parents {
+                    reached.extend(&ancestors[p]);
+                }
+                ancestors.push(reached);
+            }
+            let hex: Vec<String> = oids.iter().map(ToString::to_string).collect();
+            for root in (3..60usize).step_by(4) {
+                // The whole history at once, then small batches.
+                let mut batches: Vec<Vec<usize>> = vec![(0..60).collect()];
+                batches.extend((0..10).map(|b| {
+                    (0..3)
+                        .map(|n| pick(seed, "ask", root * 100 + b * 3 + n, 60))
+                        .collect()
+                }));
+                repo.reference("refs/heads/root", oids[root], true, "test")
+                    .unwrap();
+                for asked in batches {
+                    let commits: Vec<String> = asked.iter().map(|i| hex[*i].clone()).collect();
+                    let want: Vec<bool> =
+                        asked.iter().map(|i| ancestors[root].contains(i)).collect();
+                    let got = visible_blocking(dir.path(), &hex[root], &commits).unwrap();
+                    assert_eq!(got, want, "seed {seed}, root {root}, asked {asked:?}");
+                    let commits: Vec<CommitSha> = asked.iter().map(|i| sha(oids[*i])).collect();
+                    assert_eq!(
+                        any_unreachable(dir.path(), &commits).unwrap(),
+                        want.contains(&false),
+                        "seed {seed}, root {root}, asked {asked:?}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -81,10 +81,17 @@ where
     F: FnOnce(&mut rusqlite::Connection) -> anyhow::Result<T> + Send + 'static,
     T: Send + 'static,
 {
+    timed(counter, rows_of, crate::storage_impl::with_conn(pool, f)).await
+}
+
+/// Record the wall time and row count of `work` when it succeeds.
+pub(crate) async fn timed<T>(
+    counter: &MethodCounter,
+    rows_of: impl Fn(&T) -> u64,
+    work: impl std::future::Future<Output = ohara_core::Result<T>>,
+) -> ohara_core::Result<T> {
     let start = std::time::Instant::now();
-    let out = crate::storage_impl::with_conn(pool, f).await?;
-    let elapsed_us = start.elapsed().as_micros() as u64;
-    let rows = rows_of(&out);
-    counter.record(elapsed_us, rows);
+    let out = work.await?;
+    counter.record(start.elapsed().as_micros() as u64, rows_of(&out));
     Ok(out)
 }

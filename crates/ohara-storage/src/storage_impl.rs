@@ -1,7 +1,8 @@
 use crate::codec::pool::SqlitePoolBuilder;
-use crate::metrics::{timed_with_conn, StorageCounters};
+use crate::metrics::{timed, timed_with_conn, StorageCounters};
 use crate::migrations;
-use crate::tables::repo;
+use crate::tables::hunk_hit::HitFilter;
+use crate::tables::{hunk_vector, repo};
 use anyhow::Result;
 use deadpool_sqlite::Pool;
 use ohara_core::{
@@ -15,6 +16,10 @@ use ohara_core::{
     Result as CoreResult,
 };
 use std::path::Path;
+use std::sync::Arc;
+
+/// Read connections one vector search may use at a time.
+const MAX_PARALLEL_SCANS: usize = 8;
 
 pub struct SqliteStorage {
     pool: Pool,
@@ -59,6 +64,47 @@ impl SqliteStorage {
     /// diagnostics and tests; retrieval goes through the `Storage` lanes.
     pub async fn head_symbol_names(&self) -> CoreResult<Vec<String>> {
         with_conn(&self.pool, crate::tables::symbol::names).await
+    }
+
+    /// Vector search: scan ranges of the 8-bit vectors on separate read
+    /// connections, then rank the merged shortlist exactly. A write landing
+    /// between the steps can at most hide a deleted hunk.
+    async fn nearest_hunks(
+        &self,
+        query_emb: &[f32],
+        k: u8,
+        language: Option<&str>,
+        since_unix: Option<i64>,
+    ) -> CoreResult<Vec<HunkHit>> {
+        if with_conn(&self.pool, |c| hunk_vector::has_missing(c)).await? {
+            // Searching without those hunks beats failing, e.g. while
+            // another process holds the write lock.
+            match with_conn(&self.write_pool, |c| hunk_vector::fill_missing(c)).await {
+                Ok(added) => tracing::info!(added, "added missing 8-bit vectors"),
+                Err(e) => tracing::warn!(error = %e, "could not add missing 8-bit vectors"),
+            }
+        }
+        let max_scans = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(MAX_PARALLEL_SCANS);
+        let ranges = with_conn(&self.pool, move |c| hunk_vector::scan_ranges(c, max_scans)).await?;
+        let query: Arc<[f32]> = query_emb.into();
+        let scans = ranges.into_iter().map(|range| {
+            let query = query.clone();
+            with_conn(&self.pool, move |c| {
+                hunk_vector::shortlist(c, &query, k, range)
+            })
+        });
+        let candidates = futures::future::try_join_all(scans).await?.concat();
+        let language = language.map(str::to_string);
+        with_conn(&self.pool, move |c| {
+            let filter = HitFilter {
+                language: language.as_deref(),
+                since_unix,
+            };
+            hunk_vector::nearest(c, &query, k, candidates, filter)
+        })
+        .await
     }
 }
 
@@ -135,13 +181,10 @@ impl StorageRead for SqliteStorage {
         language: Option<&str>,
         since_unix: Option<i64>,
     ) -> CoreResult<Vec<HunkHit>> {
-        let qe = query_emb.to_vec();
-        let lang = language.map(str::to_string);
-        timed_with_conn(
-            &self.pool,
+        timed(
             &self.counters.knn_hunks,
             |v: &Vec<HunkHit>| v.len() as u64,
-            move |c| crate::tables::hunk::knn(c, &qe, k, lang.as_deref(), since_unix),
+            self.nearest_hunks(query_emb, k, language, since_unix),
         )
         .await
     }
@@ -1037,10 +1080,8 @@ mod tests {
         // *every* hunk that touched the matched symbol's file. With
         // many commits over a hot file, that fan-out can be huge (a
         // single matched symbol against 60 historical hunks = 60 raw
-        // rows). The new SQL-side LIMIT (k * SYMBOL_LANE_OVERSAMPLE)
-        // bounds SQLite's temp B-tree fill, but recall MUST be
-        // unchanged because Rust's dedup-by-first-seen runs before
-        // truncation -- the oversample factor leaves enough rows.
+        // rows). The SQL-side LIMIT bounds distinct hunks, so recall
+        // MUST be unchanged.
         //
         // Setup: 60 commits each adding one hunk to src/hot.rs, plus
         // one head-symbol named `hot_symbol` in src/hot.rs. That gives
@@ -1124,19 +1165,18 @@ mod tests {
         // Issue #57 follow-up: the dual of the high-fan-out test above.
         // That test pinned one-symbol-many-hunks; this one pins
         // many-symbols-one-hunk. Both shapes can starve the lane after
-        // the SQL-side `LIMIT :k_oversample` was added.
+        // the SQL-side `LIMIT` was added.
         //
         // Failure mode: the lane joins fts_symbol_name to *every* hunk
         // in the matched symbol's file. If a single hot file holds many
         // head-symbols that all match the query (e.g. broad-prefix
         // searches against a Java class with 30 getters), the
         // joined row count is `n_matched_symbols * n_hunks_in_file` — and
-        // SQLite's `LIMIT :k_oversample` (= k * 10) bounds *that*, not
-        // distinct hunks. With k=2 and 30 symbols matching a single hunk
-        // in file A plus 1 symbol matching a single hunk in file B, the
-        // first 20 oversample rows are all from A's single hunk; the
-        // dedup-by-first-seen in Rust collapses them to one entry, and
-        // file B's hunk never makes it through the LIMIT.
+        // a `LIMIT` over raw rows bounds *that*, not distinct hunks. With
+        // k=2 and 30 symbols matching a single hunk in file A plus 1
+        // symbol matching a single hunk in file B, the first rows are all
+        // from A's single hunk; deduplicating them in Rust leaves one
+        // entry, and file B's hunk never makes it through the LIMIT.
         //
         // The fix groups by hunk_id at the SQL level so distinct-hunk
         // selection happens before LIMIT truncation.
@@ -1983,6 +2023,61 @@ mod metrics_tests {
     use super::*;
     use ohara_core::storage::StorageWrite;
     use ohara_core::types::RepoId;
+
+    /// Store hunks the way versions before V10 do: no 8-bit copy.
+    async fn write_hunk_like_v9(s: &SqliteStorage, sha: &'static str, axis: usize) {
+        let mut embedding = vec![0.0_f32; 384];
+        embedding[axis] = 1.0;
+        with_conn(s.write_pool(), move |c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "INSERT INTO commit_record (sha, is_merge, ts, message, ulid)
+                 VALUES (?1, 0, 1, 'm', ?1)",
+                [sha],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO file_path (path, language) VALUES ('old.rs', 'rust')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO hunk (commit_sha, file_path_id, change_kind, diff_text)
+                 SELECT ?1, id, 'added', '+old' FROM file_path WHERE path = 'old.rs'",
+                [sha],
+            )?;
+            // The trigger's own insert must not disturb this id.
+            tx.execute(
+                "INSERT INTO vec_hunk (hunk_id, diff_emb) VALUES (?1, ?2)",
+                rusqlite::params![
+                    tx.last_insert_rowid(),
+                    crate::codec::vec_codec::vec_to_bytes(&embedding)
+                ],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn vector_search_finds_hunks_an_older_version_wrote_after_the_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SqliteStorage::open(dir.path().join("t.sqlite"))
+            .await
+            .unwrap();
+        let id = RepoId::from_parts("first", "/r");
+        let mut query = vec![0.0_f32; 384];
+        query[3] = 1.0;
+        // Twice: also once the index already holds 8-bit vectors.
+        for (sha, axis, want) in [("a", 5, 1), ("b", 3, 2)] {
+            write_hunk_like_v9(&s, sha, axis).await;
+            let hits = s.knn_hunks(&id, &query, 10, None, None).await.unwrap();
+            assert_eq!(hits.len(), want);
+            assert_eq!(hits[0].hunk.commit_sha, sha);
+            let missing = with_conn(s.pool(), |c| hunk_vector::has_missing(c)).await;
+            assert!(!missing.unwrap());
+        }
+    }
 
     #[tokio::test]
     async fn knn_call_increments_counters() {

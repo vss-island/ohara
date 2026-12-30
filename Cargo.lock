@@ -2598,6 +2598,7 @@ dependencies = [
  "ohara-core",
  "ohara-embed",
  "ohara-engine",
+ "ohara-git",
  "ohara-mcp",
  "ohara-storage",
  "ort",
