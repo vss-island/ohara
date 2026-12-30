@@ -23,14 +23,20 @@ pub fn put_tx(tx: &Transaction<'_>, record: &CommitRecord) -> Result<()> {
     // explicitly DELETE-then-INSERT, matching the pattern hunk::put_many
     // already uses for vec_hunk + fts_hunk_text. commit_record is a
     // regular table so OR REPLACE there is fine.
-    tx.execute(
-        "DELETE FROM vec_commit WHERE commit_sha = ?1",
-        params![&record.meta.commit_sha],
-    )?;
-    tx.execute(
-        "DELETE FROM fts_commit WHERE sha = ?1",
-        params![&record.meta.commit_sha],
-    )?;
+    //
+    // A commit without a row has no mirror rows (they share its
+    // transaction), so a new commit skips the clear: `fts_commit.sha` is
+    // `UNINDEXED`, and deleting by it scans the whole table.
+    if commit_exists(tx, &record.meta.commit_sha)? {
+        tx.execute(
+            "DELETE FROM vec_commit WHERE commit_sha = ?1",
+            params![&record.meta.commit_sha],
+        )?;
+        tx.execute(
+            "DELETE FROM fts_commit WHERE sha = ?1",
+            params![&record.meta.commit_sha],
+        )?;
+    }
     tx.execute(
         "INSERT OR REPLACE INTO commit_record (sha, parent_sha, is_merge, ts, author, message, ulid)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",

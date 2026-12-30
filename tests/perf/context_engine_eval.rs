@@ -20,10 +20,10 @@
 //! - `recall_at_5 == 1.0` (every case must hit at least one expected
 //!   commit in the top 5)
 //! - `mrr >= 0.80`
-//! - no individual query exceeds 2 s wall-time on the tiny fixture
+//! - no individual query exceeds [`HANG_MS`]
 //!
 //! Latency is a smoke signal, not the contract — the runner records
-//! p50/p95 for trend-watching.
+//! p50/p95 for trend-watching, and only a hang fails the run.
 
 use anyhow::{Context, Result};
 use ohara_core::query::PatternQuery;
@@ -39,6 +39,11 @@ use std::time::Instant;
 /// the assertion text and the per-failure dump stay in sync.
 const RERUN_CMD: &str =
     "cargo test -p ohara-perf-tests -- --ignored context_engine_eval --nocapture";
+
+/// Per-query ceiling. The former 2 s gate failed on healthy hardware every
+/// week (issue #155: 2.3–3.3 s on macos-14 runners), so it only told
+/// runners apart; this one is far enough out to mean "stuck".
+const HANG_MS: u128 = 15_000;
 
 /// One row of `golden.jsonl`. Fields mirror the schema documented in
 /// `tests/perf/README.md` and `fixtures/context_engine_eval/README.md`.
@@ -457,8 +462,8 @@ async fn context_engine_eval_passes_thresholds() -> Result<()> {
         summary.failed_ids,
     );
     assert!(
-        max_ms < 2000,
-        "individual query exceeded the 2 s smoke threshold: {max_ms} ms. Rerun: {RERUN_CMD}",
+        max_ms < HANG_MS,
+        "individual query exceeded the {HANG_MS} ms ceiling: {max_ms} ms. Rerun: {RERUN_CMD}",
     );
 
     Ok(())

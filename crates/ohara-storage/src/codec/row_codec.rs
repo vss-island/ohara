@@ -42,16 +42,14 @@ pub fn str_to_change_kind(s: &str) -> Result<ChangeKind> {
 /// caller supplies a non-NULL replacement. Used by both the hunk and
 /// symbol write paths.
 pub fn upsert_file_path(c: &Connection, path: &str, language: Option<&str>) -> Result<i64> {
-    c.execute(
+    c.prepare_cached(
         "INSERT INTO file_path (path, language, active) VALUES (?1, ?2, 1)
          ON CONFLICT(path) DO UPDATE SET language = COALESCE(excluded.language, file_path.language)",
-        params![path, language],
-    )?;
-    let id: i64 = c.query_row(
-        "SELECT id FROM file_path WHERE path = ?1",
-        params![path],
-        |r| r.get(0),
-    )?;
+    )?
+    .execute(params![path, language])?;
+    let id: i64 = c
+        .prepare_cached("SELECT id FROM file_path WHERE path = ?1")?
+        .query_row(params![path], |r| r.get(0))?;
     Ok(id)
 }
 

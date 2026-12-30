@@ -154,7 +154,7 @@ each label maps to one SHA.
 - The fixture is small enough to index in seconds on a laptop, so it can
   be run by hand on every retrieval-touching PR.
 - Initial thresholds (`recall_at_5 == 1.0`, `mrr >= 0.80`, no individual
-  query over 2 s) are tight enough to catch obvious regressions but
+  query over 15 s) are tight enough to catch obvious regressions but
   loose enough that the harness doesn't become a forcing function for
   meaningless tweaks. Latency is a smoke signal, not the contract.
 - Plans 11 and 12 (semantic hunk text, query understanding) are

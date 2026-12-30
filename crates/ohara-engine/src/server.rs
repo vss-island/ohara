@@ -29,6 +29,14 @@ pub async fn serve_unix(
 /// How long shutdown waits for in-flight requests before aborting them.
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Pause after a failed `accept`.
+const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long a client may take to send its request once connected. Clients
+/// write it immediately; one that stalls must not hold a handler (and its
+/// file descriptor) until the daemon exits.
+const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// [`serve_unix`] with an explicit shutdown grace period (test seam).
 pub(crate) async fn serve_unix_with_grace(
     engine: Arc<RetrievalEngine>,
@@ -60,6 +68,13 @@ pub(crate) async fn serve_unix_with_grace(
     loop {
         tokio::select! {
             _ = stop.cancelled() => break,
+            // Reap finished handlers as they end; the set would otherwise
+            // hold one entry per request for the daemon's whole life.
+            Some(ended) = handlers.join_next(), if !handlers.is_empty() => {
+                if let Err(e) = ended {
+                    error!("connection handler panicked: {e}");
+                }
+            }
             res = listener.accept() => {
                 match res {
                     Ok((conn, _addr)) => {
@@ -71,7 +86,12 @@ pub(crate) async fn serve_unix_with_grace(
                             }
                         });
                     }
-                    Err(e) => error!("accept error: {e}"),
+                    Err(e) => {
+                        // Out of file descriptors, accept fails again at
+                        // once: back off instead of spinning on the error.
+                        error!("accept error: {e}");
+                        tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    }
                 }
             }
         }
@@ -118,7 +138,7 @@ async fn handle_connection(
     stop: CancellationToken,
 ) -> crate::Result<()> {
     // A connect-only probe (`Client::reachable`) closes before any frame.
-    let Some(body) = read_frame_or_eof(&mut conn).await? else {
+    let Some(body) = read_request(&mut conn, REQUEST_READ_TIMEOUT).await? else {
         tracing::debug!("connection closed before the first frame");
         return Ok(());
     };
@@ -135,6 +155,16 @@ async fn handle_connection(
         stop.cancel();
     }
     Ok(())
+}
+
+/// Read one request frame, giving up after `timeout`.
+async fn read_request(
+    conn: &mut UnixStream,
+    timeout: std::time::Duration,
+) -> crate::Result<Option<Vec<u8>>> {
+    tokio::time::timeout(timeout, read_frame_or_eof(conn))
+        .await
+        .map_err(|_| EngineError::Internal(format!("no complete request within {timeout:?}")))?
 }
 
 async fn dispatch(engine: &RetrievalEngine, req: Request) -> Response {
@@ -268,6 +298,17 @@ mod tests {
     use super::*;
     use crate::engine::tests::make_test_engine;
     use crate::ipc::{Request, RequestMethod, Response};
+
+    #[tokio::test]
+    async fn a_client_that_never_finishes_its_request_is_dropped() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        client.write_all(&[0, 0]).await.unwrap(); // half a length header
+        let err = read_request(&mut server, std::time::Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no complete request"), "{err}");
+    }
 
     #[tokio::test]
     async fn server_responds_to_ping() {

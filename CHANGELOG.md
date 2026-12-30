@@ -8,8 +8,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Storing a commit no longer slows down as the index grows.** Every new
+  commit ran deletes that scanned the full-text tables, which made a full
+  index pass quadratic. New commits now skip them.
+- **Reranking wastes less time on padding.** The default cross-encoder
+  scores candidates in small batches of similar length instead of padding
+  the whole pool to its longest hunk. Same scores, same order. The opt-in
+  INT8 reranker is unchanged.
+- The opt-in INT8 reranker is now cached next to the other models, so it is
+  downloaded once more after upgrading.
+
+### Security
+
+- Updated the locked TLS, HTTP and JSON dependencies (rustls, openssl, h2,
+  quinn-proto, serde_json and others) past their published advisories.
+
 ### Fixed
 
+- **The daemon stops cleanly on SIGTERM and Ctrl-C.** It finishes requests
+  and any running index job, then removes its socket, pid and readiness
+  files. A second signal exits at once.
+- **The daemon no longer accumulates memory per request**, drops clients
+  that connect but never send a request, and backs off instead of spinning
+  when it runs out of file descriptors.
 - **A commit is never left in the index without its hunks.** The commit
   row and its hunks were written in two transactions; an interrupted
   write left a commit row that the resume skip then trusted forever. They
