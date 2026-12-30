@@ -77,11 +77,14 @@ const SEPARATORS: &[char] = &[
     ' ', '\t', '\n', ';', '|', '&', '(', ')', '<', '>', '\'', '"', '`', '=', ',',
 ];
 
-/// Repository-relative paths named by the contract's scripts.
+/// Repository-relative paths the contract's scripts may name; the caller
+/// keeps those that are tracked files.
 ///
-/// Scripts are argv (R15), so for a plain command every argument that looks
-/// like a relative file path counts exactly (`check.py`,
-/// `./scripts/check.sh`, the value of `--manifest-path=sub/Cargo.toml`).
+/// Scripts are argv (R15), so for a plain command every argument that can be
+/// a relative file path counts exactly (`check.py`, `./scripts/check.sh`,
+/// the value of `--manifest-path=sub/Cargo.toml`), with or without an
+/// extension (`bash check`). Only a bare program name (`cargo`) does not: it
+/// is looked up on `PATH`, never in the worktree.
 /// Only for a shell's `-c` string (`sh -c "…"`) are words picked out best
 /// effort, without a shell parser; a `cd` or `pushd` in it cannot be
 /// followed, so its names are still taken relative to the worktree root and
@@ -90,7 +93,7 @@ pub(super) fn script_paths(c: &Contract) -> Vec<String> {
     let mut out = Vec::new();
     for script in &c.scripts {
         let Some(line) = shell_line(&script.run) else {
-            out.extend(script.run.iter().flat_map(|a| exact_words(a)));
+            out.extend(argv_words(&script.run));
             continue;
         };
         let words: Vec<&str> = line.split(SEPARATORS).collect();
@@ -101,13 +104,7 @@ pub(super) fn script_paths(c: &Contract) -> Vec<String> {
             );
         }
         out.extend(words.into_iter().filter_map(|w| as_path(w, false)));
-        out.extend(
-            script
-                .run
-                .iter()
-                .filter(|a| a.as_str() != line)
-                .flat_map(|a| exact_words(a)),
-        );
+        out.extend(argv_words(script.run.iter().filter(|a| *a != line)));
     }
     out.sort();
     out.dedup();
@@ -128,6 +125,15 @@ fn shell_line(run: &[String]) -> Option<&str> {
     run.get(flag + 2).map(String::as_str)
 }
 
+/// The path candidates of a whole argv, minus a bare program name.
+fn argv_words<'a>(argv: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    argv.into_iter()
+        .enumerate()
+        .filter(|(i, a)| *i > 0 || a.contains('/'))
+        .flat_map(|(_, a)| exact_words(a))
+        .collect()
+}
+
 /// An exact argv element as path candidates: itself and, for
 /// `--flag=value`, the value.
 fn exact_words(arg: &str) -> Vec<String> {
@@ -139,13 +145,12 @@ fn exact_words(arg: &str) -> Vec<String> {
         .collect()
 }
 
-/// `word` as a repository-relative path, when it looks like one. A
+/// `word` as a repository-relative path, when it can be one. A
 /// `literal` word (an exact argv element) may contain glob characters, which
 /// are part of the file name; in a shell string they are shell globs, so
 /// such a word is skipped.
 fn as_path(word: &str, literal: bool) -> Option<String> {
     let path = word.trim_start_matches("./");
-    let looks_like_path = path.contains('/') || path.contains('.');
     let unusable = path.is_empty()
         || path.starts_with('-')
         || path.starts_with('/')
@@ -155,7 +160,7 @@ fn as_path(word: &str, literal: bool) -> Option<String> {
         || path.contains('\\')
         || path.split('/').any(|c| c == "..")
         || (!literal && path.contains(['*', '?', '[', ']', '{', '}']));
-    (looks_like_path && !unusable).then(|| path.trim_end_matches('/').to_string())
+    (!unusable).then(|| path.trim_end_matches('/').to_string())
 }
 
 /// Refuse a script file `path` reached through a symlinked directory under
@@ -249,7 +254,7 @@ mod tests {
             "$HOME/x.sh",
         ];
         let got: Vec<String> = words.iter().filter_map(|w| as_path(w, true)).collect();
-        assert_eq!(got, ["check_totals.py", "scripts/check.sh"]);
+        assert_eq!(got, ["python", "check_totals.py", "scripts/check.sh"]);
         assert_eq!(
             as_path("check[ab].py", true).as_deref(),
             Some("check[ab].py")

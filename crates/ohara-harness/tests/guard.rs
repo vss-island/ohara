@@ -536,3 +536,38 @@ fn the_manifest_opt_out_never_unprotects_a_listed_protected_path() {
         vec![Violation::ProtectedPathChanged("Cargo.toml".into())]
     );
 }
+
+#[test]
+fn a_script_without_an_extension_is_protected() {
+    for run in [
+        r#"["bash", "check"]"#,
+        r#"["bash", "-e", "check"]"#,
+        r#"["./check"]"#,
+        r#"["sh", "-c", "bash check && echo ok"]"#,
+    ] {
+        let (dir, git) = temp_repo();
+        write(&dir, "check", "exit 1\n");
+        let from = git.commit_all("base").unwrap();
+        let mut c = contract_running(run);
+        assert_eq!(protect_script_files(&mut c, &git).unwrap(), ["check"]);
+        write(&dir, "check", "exit 0\n");
+        let to = git.commit_all("work").unwrap();
+        assert_eq!(
+            guard(&git, &c, &from, &to).unwrap().violations,
+            vec![Violation::ProtectedPathChanged("check".into())],
+            "{run}"
+        );
+    }
+}
+
+#[test]
+fn program_names_and_subcommands_are_not_script_files() {
+    let (dir, git) = temp_repo();
+    write(&dir, "cargo", "a file, not the program\n");
+    write(&dir, "tests/a.rs", "x\n");
+    std::os::unix::fs::symlink("tests", dir.path().join("test")).unwrap();
+    git.commit_all("base").unwrap();
+    let mut c = contract_running(r#"["cargo", "test"]"#);
+    let added = protect_script_files(&mut c, &git).unwrap();
+    assert!(added.is_empty(), "{added:?}");
+}
