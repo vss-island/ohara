@@ -75,30 +75,6 @@ impl HunkRecord {
     }
 }
 
-#[cfg(test)]
-mod hunk_record_tests {
-    use super::*;
-    use crate::types::ChangeKind;
-
-    #[test]
-    fn legacy_constructor_seeds_semantic_text_from_diff_text_and_no_symbols() {
-        // Plan 11 Task 1.2: HunkRecord::legacy is the v0.6-compat
-        // shim — semantic_text mirrors diff_text byte-for-byte and
-        // symbols stays empty so test mocks compile and pre-attribution
-        // index passes still produce a populated semantic-text FTS row.
-        let hunk = Hunk {
-            commit_sha: "abc".into(),
-            file_path: "src/x.rs".into(),
-            language: Some("rust".into()),
-            change_kind: ChangeKind::Added,
-            diff_text: "+fn foo() {}\n".into(),
-        };
-        let rec = HunkRecord::legacy(hunk.clone(), vec![0.0_f32; 4]);
-        assert_eq!(rec.semantic_text, hunk.diff_text);
-        assert!(rec.symbols.is_empty());
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct CommitRecord {
     pub meta: CommitMeta,
@@ -486,4 +462,28 @@ pub trait Storage:
 impl<T> Storage for T where
     T: StorageCache + StorageExplain + StorageRead + StorageWrite + StorageStatus + ?Sized
 {
+}
+
+#[cfg(test)]
+mod hunk_record_tests {
+    use super::*;
+    use crate::types::ChangeKind;
+
+    #[test]
+    fn legacy_constructor_seeds_semantic_text_from_diff_text_and_no_symbols() {
+        // Plan 11 Task 1.2: HunkRecord::legacy is the v0.6-compat
+        // shim — semantic_text mirrors diff_text byte-for-byte and
+        // symbols stays empty so test mocks compile and pre-attribution
+        // index passes still produce a populated semantic-text FTS row.
+        let hunk = Hunk {
+            commit_sha: "abc".into(),
+            file_path: "src/x.rs".into(),
+            language: Some("rust".into()),
+            change_kind: ChangeKind::Added,
+            diff_text: "+fn foo() {}\n".into(),
+        };
+        let rec = HunkRecord::legacy(hunk.clone(), vec![0.0_f32; 4]);
+        assert_eq!(rec.semantic_text, hunk.diff_text);
+        assert!(rec.symbols.is_empty());
+    }
 }
