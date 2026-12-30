@@ -4,6 +4,7 @@ use ohara_core::CommitSha;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::{UnixListener, UnixStream};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -17,7 +18,8 @@ use crate::ipc::{ErrorCode, ErrorPayload, Request, RequestMethod, Response};
 ///
 /// Each accepted connection is handled in its own `tokio::spawn` task.
 /// After a [`RequestMethod::Shutdown`] is dispatched the stop token is
-/// cancelled, which unblocks the `select!` and exits the loop cleanly.
+/// cancelled, which ends the loop. The socket is removed only once no index
+/// or prune job is running.
 pub async fn serve_unix(
     engine: Arc<RetrievalEngine>,
     socket_path: &Path,
@@ -28,6 +30,9 @@ pub async fn serve_unix(
 
 /// How long shutdown waits for in-flight requests before aborting them.
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Refusal sent to clients that arrive while the daemon is stopping.
+pub(crate) const SHUTTING_DOWN: &str = "daemon is shutting down; retry once it has stopped";
 
 /// Pause after a failed `accept`.
 const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
@@ -63,61 +68,81 @@ pub(crate) async fn serve_unix_with_grace(
         .map_err(|e| EngineError::Internal(format!("bind {socket_path:?}: {e}")))?;
     set_socket_perms(socket_path)?;
     info!(socket=?socket_path, "ohara serve listening");
-    let stop_for_dispatch = stop.clone();
-    let mut handlers = tokio::task::JoinSet::new();
-    loop {
+    let mut handlers = JoinSet::new();
+    while !stop.is_cancelled() {
         tokio::select! {
             _ = stop.cancelled() => break,
-            // Reap finished handlers as they end; the set would otherwise
-            // hold one entry per request for the daemon's whole life.
-            Some(ended) = handlers.join_next(), if !handlers.is_empty() => {
-                if let Err(e) = ended {
-                    error!("connection handler panicked: {e}");
-                }
-            }
-            res = listener.accept() => {
-                match res {
-                    Ok((conn, _addr)) => {
-                        let eng = engine.clone();
-                        let stop_d = stop_for_dispatch.clone();
-                        handlers.spawn(async move {
-                            if let Err(e) = handle_connection(eng, conn, stop_d).await {
-                                warn!("connection handler: {e}");
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        // Out of file descriptors, accept fails again at
-                        // once: back off instead of spinning on the error.
-                        error!("accept error: {e}");
-                        tokio::time::sleep(ACCEPT_BACKOFF).await;
-                    }
-                }
-            }
+            Some(ended) = handlers.join_next(), if !handlers.is_empty() => log_panic(ended),
+            res = listener.accept() => on_accept(res, &engine, &stop, &mut handlers).await,
         }
     }
-    // Drain in-flight handlers with a bounded grace period so requests
-    // that are mid-flight are not abruptly aborted.
-    let drain = async { while handlers.join_next().await.is_some() {} };
-    if tokio::time::timeout(grace, drain).await.is_err() {
-        drain_running_jobs(&mut handlers, &engine).await;
-    }
+    drain(&listener, &engine, &stop, &mut handlers, grace).await;
     let _ = std::fs::remove_file(socket_path);
     Ok(())
 }
 
-/// Past the grace period, keep draining while an index or prune job runs.
-/// Aborting its handler would drop the job lock and the indexer future while
-/// the job's spawned workers keep writing; letting the job finish ends them
-/// cleanly. Handlers left once no job runs are aborted with the set.
-async fn drain_running_jobs(handlers: &mut tokio::task::JoinSet<()>, engine: &RetrievalEngine) {
+/// Handle one `accept` result: serve the connection in its own task.
+async fn on_accept(
+    accepted: std::io::Result<(UnixStream, tokio::net::unix::SocketAddr)>,
+    engine: &Arc<RetrievalEngine>,
+    stop: &CancellationToken,
+    handlers: &mut JoinSet<()>,
+) {
+    match accepted {
+        Ok((conn, _addr)) => {
+            let (engine, stop) = (engine.clone(), stop.clone());
+            handlers.spawn(async move {
+                if let Err(e) = handle_connection(engine, conn, stop).await {
+                    warn!("connection handler: {e}");
+                }
+            });
+        }
+        Err(e) => {
+            // Out of file descriptors, accept fails again at once: back off
+            // instead of spinning on the error.
+            error!("accept error: {e}");
+            tokio::time::sleep(ACCEPT_BACKOFF).await;
+        }
+    }
+}
+
+/// Finished handlers are reaped as they end; the set would otherwise hold
+/// one entry per request for the daemon's whole life.
+fn log_panic(ended: Result<(), tokio::task::JoinError>) {
+    if let Err(e) = ended {
+        error!("connection handler panicked: {e}");
+    }
+}
+
+/// After the stop: wait for in-flight requests, for at most `grace`, and for
+/// every running index or prune job, however long it takes. Aborting a job
+/// would drop its lock while its spawned workers keep writing. Handlers left
+/// once no job runs are aborted with the set.
+///
+/// The socket stays open meanwhile and new requests are refused. With the
+/// socket gone, `ohara index` would take the daemon for dead and start a
+/// second writer next to the running job.
+async fn drain(
+    listener: &UnixListener,
+    engine: &Arc<RetrievalEngine>,
+    stop: &CancellationToken,
+    handlers: &mut JoinSet<()>,
+    grace: std::time::Duration,
+) {
+    // Zero idle time always qualifies: from here on no job is admitted.
+    engine.begin_idle_shutdown(std::time::Duration::ZERO);
     if engine.has_running_job() {
         info!("waiting for a running index or prune job before shutting down");
     }
-    while engine.has_running_job() {
-        let next = tokio::time::timeout(JOB_POLL, handlers.join_next()).await;
-        if let Ok(None) = next {
-            return;
+    let deadline = tokio::time::Instant::now() + grace;
+    while engine.has_running_job()
+        || (!handlers.is_empty() && tokio::time::Instant::now() < deadline)
+    {
+        tokio::select! {
+            Some(ended) = handlers.join_next(), if !handlers.is_empty() => log_panic(ended),
+            res = listener.accept() => on_accept(res, engine, stop, handlers).await,
+            // Re-check the job and the deadline.
+            _ = tokio::time::sleep(JOB_POLL) => {}
         }
     }
 }
@@ -146,7 +171,13 @@ async fn handle_connection(
         .map_err(|e| EngineError::Internal(format!("decode request: {e}")))?;
     engine.touch();
     let is_shutdown = matches!(req.method, RequestMethod::Shutdown);
-    let resp = dispatch(&engine, req).await;
+    let resp = if stop.is_cancelled() && !is_shutdown && !matches!(req.method, RequestMethod::Ping)
+    {
+        // Answer at once, so a query falls back in-process without waiting.
+        error_response(req.id, ErrorCode::Internal, SHUTTING_DOWN)
+    } else {
+        dispatch(&engine, req).await
+    };
     let bytes = serde_json::to_vec(&resp)
         .map_err(|e| EngineError::Internal(format!("encode response: {e}")))?;
     write_frame(&mut conn, &bytes).await?;

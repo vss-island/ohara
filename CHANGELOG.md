@@ -40,9 +40,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **The daemon stops cleanly on SIGTERM and Ctrl-C.** It finishes requests
-  and any running index job, then removes its socket, pid and readiness
-  files. A second signal exits at once.
+- **The daemon stops cleanly on SIGTERM and Ctrl-C.** It gives requests in
+  flight up to 5 seconds, finishes any running index or prune job, then
+  removes its socket, pid and readiness files. A second signal exits at once.
+- **Stopping a daemon mid-index no longer invites a second writer.** Until its
+  job ends, a stopping daemon stays registered and refuses new requests, so
+  `ohara index --incremental` reports that it is shutting down instead of
+  indexing alongside it, and queries run in-process without a wait. This
+  covers `ohara daemon stop`, signals and the idle exit.
 - **The daemon no longer accumulates memory per request**, drops clients
   that connect but never send a request, and backs off instead of spinning
   when it runs out of file descriptors.

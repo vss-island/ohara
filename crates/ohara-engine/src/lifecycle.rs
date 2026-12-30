@@ -129,6 +129,19 @@ pub fn heartbeat(registry_path: &Path, pid: u32) {
     }
 }
 
+/// Daemon-side exit: drop `pid`'s record so the next client starts a new
+/// daemon at once. Best-effort, like [`heartbeat`]: a leftover record is
+/// pruned once its process is gone.
+pub(crate) fn unregister(registry_path: &Path, pid: u32) {
+    // Opening would recreate a registry that a version upgrade swept away.
+    if !registry_path.exists() {
+        return;
+    }
+    if let Err(e) = Registry::open(registry_path).and_then(|reg| reg.unregister(pid)) {
+        tracing::debug!(error = %e, pid, "daemon unregister failed");
+    }
+}
+
 pub(crate) fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

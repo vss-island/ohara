@@ -1668,6 +1668,104 @@ async fn shutdown_waits_for_a_running_index_job_past_the_grace_period() {
     assert!(!engine.index_service.is_busy(), "no job outlives shutdown");
 }
 
+/// A stopping daemon that vanished while its queued job still writes would
+/// make `ohara index` start a second writer.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_stopping_daemon_stays_visible_and_refuses_work_until_its_queued_job_ends() {
+    use crate::ipc::{Request, RequestMethod};
+    let _g = env_lock();
+    let ohara_home = tempfile::tempdir().unwrap();
+    std::env::set_var("OHARA_HOME", ohara_home.path());
+    let (_main, slot1) = repo_with_worktree().await;
+    let wt_repo = git2::Repository::open(&slot1).unwrap();
+    let head = commit_file(&wt_repo, "c.rs", "fn three() {}\n", "third").to_string();
+    let emb = Arc::new(QueueEmbedder::new(std::time::Duration::ZERO, true));
+    let engine = Arc::new(RetrievalEngine::new(emb.clone(), Arc::new(DummyReranker)));
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("d.sock");
+    let ready = dir.path().join("d.ready");
+    let reg_path = dir.path().join("v").join("registry.json");
+    std::fs::create_dir_all(reg_path.parent().unwrap()).unwrap();
+    let reg = crate::registry::Registry::open(&reg_path).unwrap();
+    let stale_health = crate::lifecycle::now_unix() - 60;
+    let record = crate::registry::DaemonRecord {
+        pid: std::process::id(),
+        socket_path: sock.clone(),
+        ohara_version: "1.2.3".into(),
+        ohara_git_sha: None,
+        started_at_unix: stale_health,
+        last_health_unix: stale_health,
+    };
+    let stop = tokio_util::sync::CancellationToken::new();
+    let daemon = tokio::spawn(crate::daemon::run_until_stopped(
+        engine.clone(),
+        crate::daemon::DaemonOptions {
+            socket: sock.clone(),
+            pid_file: dir.path().join("d.pid"),
+            readiness_file: ready.clone(),
+            idle_timeout_secs: 0,
+            registry_path: Some(reg_path.clone()),
+            reranker_idle_secs: 0,
+        },
+        stop.clone(),
+        std::time::Duration::from_millis(50),
+    ));
+    while !ready.exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let call = |method| {
+        let req = Request {
+            id: 1,
+            repo_path: Some(slot1.display().to_string()),
+            method,
+        };
+        let client = crate::client::Client::connect(&sock);
+        async move {
+            client
+                .call_with_timeout(req, std::time::Duration::from_secs(5))
+                .await
+                .expect("a stopping daemon must still answer")
+        }
+    };
+    assert!(call(RequestMethod::IndexTip).await.error.is_none());
+    emb.started.notified().await;
+
+    // The job has no connection handler, so nothing but the job itself
+    // keeps the listener alive.
+    stop.cancel();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    reg.register(record).unwrap();
+    for method in [
+        RequestMethod::EnsureIndexed { sha: head.clone() },
+        RequestMethod::IndexTip,
+        RequestMethod::IndexStatus,
+    ] {
+        let err = call(method).await.error.expect("must be refused");
+        assert!(err.message.contains("shutting down"), "got {err:?}");
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let records = reg.list().unwrap();
+    assert!(
+        records[0].last_health_unix > stale_health,
+        "the heartbeat must outlive the stop while a job runs"
+    );
+
+    emb.release();
+    tokio::time::timeout(std::time::Duration::from_secs(10), daemon)
+        .await
+        .expect("the daemon must exit once the job ends")
+        .unwrap()
+        .expect("daemon");
+    assert_eq!(tip_of(&slot1).await.as_deref(), Some(head.as_str()));
+    assert!(!sock.exists(), "socket left behind");
+    assert!(
+        reg.list().unwrap().is_empty(),
+        "registry record left behind"
+    );
+}
+
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn a_job_starting_after_the_idle_shutdown_decision_is_refused() {
