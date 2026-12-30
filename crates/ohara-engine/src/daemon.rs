@@ -41,7 +41,37 @@ pub async fn run_daemon(opts: DaemonOptions) -> crate::Result<()> {
     let reranker: Arc<dyn ohara_core::embed::RerankProvider> =
         Arc::new(ohara_embed::LazyFastEmbedReranker::new());
     let engine = Arc::new(RetrievalEngine::new(embedder, reranker));
-    run_daemon_with_engine(engine, opts).await
+    let stop = CancellationToken::new();
+    stop_on_signal(stop.clone())?;
+    run_until_stopped(engine, opts, stop).await
+}
+
+/// Turn SIGTERM / SIGINT into a clean stop: in-flight requests and a running
+/// index job finish, then the socket, pid and readiness files are removed.
+/// Waiting for an index job can take minutes, so a second signal exits at
+/// once, as the first did before this handler existed.
+fn stop_on_signal(stop: CancellationToken) -> crate::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let listen = |kind| {
+        signal(kind).map_err(|e| EngineError::Internal(format!("install signal handler: {e}")))
+    };
+    let mut terminate = listen(SignalKind::terminate())?;
+    let mut interrupt = listen(SignalKind::interrupt())?;
+    // Lives as long as the process: it only ever waits for signals.
+    tokio::spawn(async move {
+        loop {
+            let signal_number = tokio::select! {
+                _ = terminate.recv() => libc::SIGTERM,
+                _ = interrupt.recv() => libc::SIGINT,
+            };
+            if stop.is_cancelled() {
+                std::process::exit(128 + signal_number);
+            }
+            info!(signal_number, "signal received, shutting down");
+            stop.cancel();
+        }
+    });
+    Ok(())
 }
 
 /// Bind, write pid/readiness files, run watchdogs, serve until Shutdown
@@ -50,7 +80,15 @@ pub async fn run_daemon_with_engine(
     engine: Arc<RetrievalEngine>,
     opts: DaemonOptions,
 ) -> crate::Result<()> {
-    let stop = CancellationToken::new();
+    run_until_stopped(engine, opts, CancellationToken::new()).await
+}
+
+/// [`run_daemon_with_engine`], also stopping when the caller cancels `stop`.
+async fn run_until_stopped(
+    engine: Arc<RetrievalEngine>,
+    opts: DaemonOptions,
+    stop: CancellationToken,
+) -> crate::Result<()> {
     let listener_engine = engine.clone();
     let listener_stop = stop.clone();
     let socket = opts.socket.clone();
