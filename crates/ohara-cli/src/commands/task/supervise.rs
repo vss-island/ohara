@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use ohara_core::task::{StateChange, TaskId, TaskRecord, TaskState, TaskStore};
 use ohara_harness::agent::roles::RoleRunner;
 use ohara_harness::git::Git;
-use ohara_harness::supervisor::{Supervisor, HANDBACK_NOTE, SUMMARY};
+use ohara_harness::supervisor::{Supervisor, HANDBACK_NOTE, HANDED_BACK};
 use ohara_harness::workflow::Workflow;
 
 use super::view::heartbeat_is_fresh;
@@ -225,7 +225,7 @@ pub fn stop_message(before: &TaskRecord, now: DateTime<Utc>) -> String {
 /// runs it (it died, or a Ctrl-C ended it before hand-back), the hand-back
 /// happens here: the interrupted round is undone and the last checkpoint
 /// delivered, with no new round and no agent. A `Stopped` task left in that
-/// state (no `summary.md` yet) can be stopped again to retry.
+/// state (not handed back since it last ran) can be stopped again to retry.
 pub async fn stop_and_hand_back(
     store: Arc<dyn TaskStore>,
     runner: RoleRunner,
@@ -234,7 +234,7 @@ pub async fn stop_and_hand_back(
     out: &mut dyn Write,
 ) -> Result<TaskRecord> {
     let before = get(&*store, id).await?;
-    let handed_back = task_dir(id)?.join(SUMMARY).exists();
+    let handed_back = task_dir(id)?.join(HANDED_BACK).exists();
     let retry = before.state == TaskState::Stopped
         && before.contract_hash.is_some()
         && !handed_back
@@ -307,6 +307,14 @@ pub async fn prepare_resume(
             "task {id} is {}; only interrupted or stopped tasks resume",
             other.as_str()
         ),
+    }
+    // It runs again, so an earlier hand-back no longer covers it: `stop` must
+    // be able to hand back the new work.
+    let marker = task_dir(id)?.join(HANDED_BACK);
+    if let Err(e) = std::fs::remove_file(&marker) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e).with_context(|| format!("removing {}", marker.display()));
+        }
     }
     let change = StateChange {
         to: TaskState::Running,
