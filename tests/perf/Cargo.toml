@@ -14,6 +14,20 @@ publish = false
 path = "src/lib.rs"
 
 [[test]]
+# Git-side history scaling (identity, walks, visibility, diffs) on the
+# repository named by OHARA_PERF_REPO. `#[ignore]`'d; needs no models:
+#   cargo test -p ohara-perf-tests --release -- --ignored git_history_scaling --nocapture
+name = "git_history_scaling"
+path = "git_history_scaling.rs"
+
+[[test]]
+# Latency of each storage retrieval lane as the index grows.
+# `#[ignore]`'d; needs no models:
+#   cargo test -p ohara-perf-tests --release -- --ignored storage_query_scaling --nocapture
+name = "storage_query_scaling"
+path = "storage_query_scaling.rs"
+
+[[test]]
 name = "quest_db_baseline"
 path = "quest_db_baseline.rs"
 
@@ -175,6 +189,7 @@ ohara-cli = { path = "../../crates/ohara-cli" }
 ohara-core = { path = "../../crates/ohara-core" }
 ohara-embed = { path = "../../crates/ohara-embed" }
 ohara-engine = { path = "../../crates/ohara-engine", features = ["perf-hooks"] }
+ohara-git = { path = "../../crates/ohara-git" }
 ohara-mcp = { path = "../../crates/ohara-mcp" }
 ohara-storage = { path = "../../crates/ohara-storage" }
 anyhow.workspace = true
