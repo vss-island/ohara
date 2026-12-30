@@ -101,6 +101,10 @@ jobs:
     name: context_engine_eval
     runs-on: macos-14
     timeout-minutes: 60
+    env:
+      # Models default to the OS cache dir; pin them to the path that the
+      # "Cache fastembed model downloads" step saves.
+      FASTEMBED_CACHE_DIR: ${{ github.workspace }}/.fastembed_cache
     steps:
       - name: Checkout ohara
         uses: actions/checkout@v4
