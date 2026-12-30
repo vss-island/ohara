@@ -38,6 +38,25 @@ pub(crate) struct Candidate {
     hunk_id: i64,
 }
 
+/// Whether [`fill_missing`] has work to do. Normally one lookup in an
+/// empty table.
+pub(crate) fn has_missing(c: &Connection) -> Result<bool> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM hunk_vector_pending)";
+    Ok(c.prepare_cached(sql)?.query_row([], |r| r.get(0))?)
+}
+
+/// Add the 8-bit copies that an older ohara process left out, and return
+/// how many. Triggers take the filled hunks off the pending list.
+pub(crate) fn fill_missing(c: &Connection) -> Result<usize> {
+    Ok(c.execute(
+        "INSERT OR IGNORE INTO hunk_vector_i8 (hunk_id, emb)
+         SELECT v.hunk_id, vec_quantize_int8(v.diff_emb, 'unit')
+         FROM hunk_vector_pending p
+         CROSS JOIN vec_hunk v ON v.hunk_id = p.hunk_id",
+        [],
+    )?)
+}
+
 /// Split the stored hunk ids into at most `max_scans` ranges.
 pub(crate) fn scan_ranges(c: &Connection, max_scans: usize) -> Result<Vec<IdRange>> {
     let bound = |sql: &str| -> Result<Option<i64>> {

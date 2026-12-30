@@ -85,6 +85,18 @@ sqlite-vec's own `MATCH` scan and runs in parallel.
 V10 fills the table from `vec_hunk`, so an existing index needs no
 re-embedding.
 
+### V11 — hunks waiting for their 8-bit vector
+
+| Table / column | Kind | Purpose |
+|----------------|------|---------|
+| `hunk_vector_pending(hunk_id)` | new table | Hunks that have no `hunk_vector_i8` row yet. Kept by triggers. |
+
+A process from before V10 that keeps running through the upgrade writes
+hunks without the 8-bit copy. The triggers run for its writes as well, so
+those hunks land in this table, and the next vector search adds their
+copies before it scans. Current versions write both rows in one
+transaction and leave the table empty.
+
 ## Idempotency
 
 Indexing is structured so any pass can be repeated without

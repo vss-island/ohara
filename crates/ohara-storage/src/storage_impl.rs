@@ -76,6 +76,14 @@ impl SqliteStorage {
         language: Option<&str>,
         since_unix: Option<i64>,
     ) -> CoreResult<Vec<HunkHit>> {
+        if with_conn(&self.pool, |c| hunk_vector::has_missing(c)).await? {
+            // Searching without those hunks beats failing, e.g. while
+            // another process holds the write lock.
+            match with_conn(&self.write_pool, |c| hunk_vector::fill_missing(c)).await {
+                Ok(added) => tracing::info!(added, "added missing 8-bit vectors"),
+                Err(e) => tracing::warn!(error = %e, "could not add missing 8-bit vectors"),
+            }
+        }
         let max_scans = std::thread::available_parallelism()
             .map_or(1, std::num::NonZeroUsize::get)
             .min(MAX_PARALLEL_SCANS);
@@ -2015,6 +2023,61 @@ mod metrics_tests {
     use super::*;
     use ohara_core::storage::StorageWrite;
     use ohara_core::types::RepoId;
+
+    /// Store hunks the way versions before V10 do: no 8-bit copy.
+    async fn write_hunk_like_v9(s: &SqliteStorage, sha: &'static str, axis: usize) {
+        let mut embedding = vec![0.0_f32; 384];
+        embedding[axis] = 1.0;
+        with_conn(s.write_pool(), move |c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "INSERT INTO commit_record (sha, is_merge, ts, message, ulid)
+                 VALUES (?1, 0, 1, 'm', ?1)",
+                [sha],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO file_path (path, language) VALUES ('old.rs', 'rust')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO hunk (commit_sha, file_path_id, change_kind, diff_text)
+                 SELECT ?1, id, 'added', '+old' FROM file_path WHERE path = 'old.rs'",
+                [sha],
+            )?;
+            // The trigger's own insert must not disturb this id.
+            tx.execute(
+                "INSERT INTO vec_hunk (hunk_id, diff_emb) VALUES (?1, ?2)",
+                rusqlite::params![
+                    tx.last_insert_rowid(),
+                    crate::codec::vec_codec::vec_to_bytes(&embedding)
+                ],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn vector_search_finds_hunks_an_older_version_wrote_after_the_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SqliteStorage::open(dir.path().join("t.sqlite"))
+            .await
+            .unwrap();
+        let id = RepoId::from_parts("first", "/r");
+        let mut query = vec![0.0_f32; 384];
+        query[3] = 1.0;
+        // Twice: also once the index already holds 8-bit vectors.
+        for (sha, axis, want) in [("a", 5, 1), ("b", 3, 2)] {
+            write_hunk_like_v9(&s, sha, axis).await;
+            let hits = s.knn_hunks(&id, &query, 10, None, None).await.unwrap();
+            assert_eq!(hits.len(), want);
+            assert_eq!(hits[0].hunk.commit_sha, sha);
+            let missing = with_conn(s.pool(), |c| hunk_vector::has_missing(c)).await;
+            assert!(!missing.unwrap());
+        }
+    }
 
     #[tokio::test]
     async fn knn_call_increments_counters() {

@@ -276,6 +276,7 @@ mod proptests {
             )
             .unwrap();
         assert_eq!(unmatched_i8, 0, "vec_hunk and hunk_vector_i8 disagree");
+        assert!(!crate::tables::hunk_vector::has_missing(c).unwrap());
 
         let orphan_fts_text: i64 = c
             .query_row(

@@ -20,9 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   copy of the embeddings on several cores, then ranks the best candidates
   by exact distance. Existing indexes gain the copy automatically (no
   re-embedding) the first time this version opens them; the index grows by
-  about 0.4 KB per stored diff. Stop a running `ohara serve` from an older
-  version before upgrading: diffs it indexes afterwards would be missing
-  from vector search.
+  about 0.4 KB per stored diff. Diffs that an older
+  `ohara serve` still running during the upgrade indexes afterwards are
+  added at the next search.
 - **Storing a commit no longer slows down as the index grows.** Every new
   commit ran deletes that scanned the full-text tables, which made a full
   index pass quadratic. New commits now skip them.

@@ -109,6 +109,25 @@ mod tests {
     }
 
     #[test]
+    fn v11_lists_hunks_missed_since_v10() {
+        let mut c = fresh_conn();
+        run_to_version(&mut c, 10);
+        c.execute_batch(
+            "INSERT INTO commit_record (sha, is_merge, ts, message) VALUES ('c', 0, 1, 'm');
+             INSERT INTO file_path (id, path) VALUES (1, 'a.rs');
+             INSERT INTO hunk (id, commit_sha, file_path_id, change_kind, diff_text)
+                 VALUES (7, 'c', 1, 'added', '+x'), (8, 'c', 1, 'added', '+y');
+             INSERT INTO hunk_vector_i8 (hunk_id, emb) VALUES (7, zeroblob(384));",
+        )
+        .unwrap();
+        run(&mut c).unwrap();
+        let pending: i64 = c
+            .query_row("SELECT hunk_id FROM hunk_vector_pending", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending, 8);
+    }
+
+    #[test]
     fn migrations_create_hunk_and_vec_hunk_tables_on_fresh_db() {
         crate::codec::pool::register_vec_auto_extension().unwrap(); // register vec extension before opening any connection
         let mut c = Connection::open_in_memory().unwrap();
