@@ -84,15 +84,22 @@ pub fn bm25_by_historical_symbol(
          LIMIT :k"
     );
     let needle = format!("%{}%", query.to_lowercase());
-    ranked_hits(c, &ranked_sql, &needle, k, filter, |confidence| {
-        // Exact spans are most trustworthy, header-only is somewhat
-        // trustworthy.
-        match confidence as i64 {
-            0 => 1.0,
-            1 => 0.6,
-            _ => 0.3,
-        }
-    })
+    ranked_hits(
+        c,
+        &ranked_sql,
+        &[(":query", &needle)],
+        k,
+        filter,
+        |confidence| {
+            // Exact spans are most trustworthy, header-only is somewhat
+            // trustworthy.
+            match confidence as i64 {
+                0 => 1.0,
+                1 => 0.6,
+                _ => 0.3,
+            }
+        },
+    )
 }
 
 /// Plan 11: fetch all `HunkSymbol` rows for a given hunk id. Used by

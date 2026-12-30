@@ -70,6 +70,21 @@ index needs no re-index. From V7 on, `repo.last_indexed_commit` stays
 in the schema but nothing reads it; `indexed_tip` is the only record
 of how far indexing has got.
 
+### V10 — 8-bit vectors for search
+
+| Table / column | Kind | Purpose |
+|----------------|------|---------|
+| `hunk_vector_i8(hunk_id, emb)` | new table | 8-bit copy of each `vec_hunk` embedding (384 bytes). Rows are deleted with their hunk. |
+
+Vector search scans `hunk_vector_i8` for the closest candidates, split
+over up to eight read connections, keeps four times as many as requested,
+and orders those by exact distance to the float vectors in `vec_hunk`.
+The scan still visits every hunk; it is cheaper per hunk than
+sqlite-vec's own `MATCH` scan and runs in parallel.
+
+V10 fills the table from `vec_hunk`, so an existing index needs no
+re-embedding.
+
 ## Idempotency
 
 Indexing is structured so any pass can be repeated without

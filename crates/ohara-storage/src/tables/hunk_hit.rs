@@ -51,14 +51,14 @@ impl HitFilter<'_> {
 ///
 /// `ranked_sql` must return at most `:k` rows of
 /// `(hunk_id, rank_score, tie)` where a smaller `(rank_score, tie)` is a
-/// better match; remaining ties go to the lower hunk id. It may use the
-/// binds `:query`, `:k`, and `:lang` / `:ts` when `filter` sets them.
+/// better match; remaining ties go to the lower hunk id. It may use
+/// `query_binds`, `:k`, and `:lang` / `:ts` when `filter` sets them.
 /// `similarity` maps `rank_score` to the "higher is better" score of a
 /// [`HunkHit`]. A hunk ranked more than once is returned once.
 pub(crate) fn ranked_hits(
     c: &Connection,
     ranked_sql: &str,
-    query: &str,
+    query_binds: &[(&str, &dyn ToSql)],
     k: u8,
     filter: HitFilter<'_>,
     similarity: fn(f64) -> f32,
@@ -75,7 +75,8 @@ pub(crate) fn ranked_hits(
          ORDER BY ranked.rank_score ASC, ranked.tie ASC, h.id ASC"
     );
     let k = i64::from(k);
-    let mut binds: Vec<(&str, &dyn ToSql)> = vec![(":query", &query), (":k", &k)];
+    let mut binds: Vec<(&str, &dyn ToSql)> = query_binds.to_vec();
+    binds.push((":k", &k));
     if let Some(language) = filter.language.as_ref() {
         binds.push((":lang", language));
     }

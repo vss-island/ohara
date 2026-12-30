@@ -19,7 +19,7 @@ const HUNKS_PER_COMMIT: usize = 5;
 const DIFF_LINES: usize = 40;
 const VOCABULARY: u64 = 20_000;
 const LANE_K: u8 = 100;
-const REPEATS: usize = 5;
+const REPEATS: usize = 15;
 
 /// Small deterministic generator, so runs are comparable.
 struct Rng(u64);

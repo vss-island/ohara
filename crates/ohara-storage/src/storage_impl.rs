@@ -1,7 +1,8 @@
 use crate::codec::pool::SqlitePoolBuilder;
-use crate::metrics::{timed_with_conn, StorageCounters};
+use crate::metrics::{timed, timed_with_conn, StorageCounters};
 use crate::migrations;
-use crate::tables::repo;
+use crate::tables::hunk_hit::HitFilter;
+use crate::tables::{hunk_vector, repo};
 use anyhow::Result;
 use deadpool_sqlite::Pool;
 use ohara_core::{
@@ -15,6 +16,10 @@ use ohara_core::{
     Result as CoreResult,
 };
 use std::path::Path;
+use std::sync::Arc;
+
+/// Read connections one vector search may use at a time.
+const MAX_PARALLEL_SCANS: usize = 8;
 
 pub struct SqliteStorage {
     pool: Pool,
@@ -59,6 +64,39 @@ impl SqliteStorage {
     /// diagnostics and tests; retrieval goes through the `Storage` lanes.
     pub async fn head_symbol_names(&self) -> CoreResult<Vec<String>> {
         with_conn(&self.pool, crate::tables::symbol::names).await
+    }
+
+    /// Vector search: scan ranges of the 8-bit vectors on separate read
+    /// connections, then rank the merged shortlist exactly. A write landing
+    /// between the steps can at most hide a deleted hunk.
+    async fn nearest_hunks(
+        &self,
+        query_emb: &[f32],
+        k: u8,
+        language: Option<&str>,
+        since_unix: Option<i64>,
+    ) -> CoreResult<Vec<HunkHit>> {
+        let max_scans = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(MAX_PARALLEL_SCANS);
+        let ranges = with_conn(&self.pool, move |c| hunk_vector::scan_ranges(c, max_scans)).await?;
+        let query: Arc<[f32]> = query_emb.into();
+        let scans = ranges.into_iter().map(|range| {
+            let query = query.clone();
+            with_conn(&self.pool, move |c| {
+                hunk_vector::shortlist(c, &query, k, range)
+            })
+        });
+        let candidates = futures::future::try_join_all(scans).await?.concat();
+        let language = language.map(str::to_string);
+        with_conn(&self.pool, move |c| {
+            let filter = HitFilter {
+                language: language.as_deref(),
+                since_unix,
+            };
+            hunk_vector::nearest(c, &query, k, candidates, filter)
+        })
+        .await
     }
 }
 
@@ -135,13 +173,10 @@ impl StorageRead for SqliteStorage {
         language: Option<&str>,
         since_unix: Option<i64>,
     ) -> CoreResult<Vec<HunkHit>> {
-        let qe = query_emb.to_vec();
-        let lang = language.map(str::to_string);
-        timed_with_conn(
-            &self.pool,
+        timed(
             &self.counters.knn_hunks,
             |v: &Vec<HunkHit>| v.len() as u64,
-            move |c| crate::tables::hunk::knn(c, &qe, k, lang.as_deref(), since_unix),
+            self.nearest_hunks(query_emb, k, language, since_unix),
         )
         .await
     }

@@ -107,7 +107,14 @@ pub fn bm25_by_name(
         since_unix,
     };
     let ranked_sql = build_ranked_sql(filter);
-    ranked_hits(c, &ranked_sql, &match_query, k, filter, bm25_similarity)
+    ranked_hits(
+        c,
+        &ranked_sql,
+        &[(":query", &match_query)],
+        k,
+        filter,
+        bm25_similarity,
+    )
 }
 
 /// Build the ranking half of the BM25-by-symbol-name lane. Extracted so
