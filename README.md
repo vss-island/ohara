@@ -1,5 +1,9 @@
 # ohara
 
+[![Documentation](https://img.shields.io/badge/docs-vsslog.dev-blue)](https://vsslog.dev/ohara/)
+[![CI status](https://github.com/vss-island/ohara/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/vss-island/ohara/actions/workflows/ci.yml?query=branch%3Amain)
+[![Latest release](https://img.shields.io/github/v/release/vss-island/ohara)](https://github.com/vss-island/ohara/releases/latest)
+
 <p align="center">
   <img src="docs/img/ohara-tree.webp" alt="Ohara, with the Tree of Knowledge" width="640" />
 </p>
@@ -52,7 +56,7 @@ language support (sealed types, records, data classes, annotations
 preserved in `source_text` for Spring-friendly retrieval); v0.5 =
 `explain_change`; v0.5.1 = progress bar, abort-resume hardening, and
 `ohara update`. The full per-release breakdown lives in the
-[changelog](https://vss96.github.io/ohara/changelog.html).
+[changelog](https://vsslog.dev/ohara/changelog.html).
 
 Languages: **Rust, TypeScript, JavaScript, Python, Java, Kotlin.** Class- and method-level
 annotations (`@RestController`, `@Service`, `@Component`,
@@ -124,7 +128,7 @@ rebuild is needed when switching.
     cargo build --release --features cuda
 
 then `ohara index --embed-provider cuda`. See
-[`ohara index`](https://vss96.github.io/ohara/cli/index.html) for the
+[`ohara index`](https://vsslog.dev/ohara/cli/index.html) for the
 full flag set. Source builds stay CPU-only by default.
 
 ## Quickstart
@@ -149,7 +153,7 @@ embedder warm; pass `--no-daemon` to skip it, or see `ohara daemon --help`.
 
 Registers the MCP server, ships two skills (`ohara:lineage`,
 `ohara:indexing`), and auto-downloads the binary on first use. Full
-details in the [docs site](https://vss96.github.io/ohara/claude-code-plugin.html).
+details in the [docs site](https://vsslog.dev/ohara/claude-code-plugin.html).
 
 ### Other MCP clients
 
@@ -175,7 +179,7 @@ Drop that block into the right config file:
 - **OpenAI Codex CLI:** `~/.codex/config.toml` with a `[mcp_servers.ohara]` block (TOML, not JSON).
 - **OpenCode:** `~/.config/opencode/opencode.json` or repo-root `opencode.json` under an `mcp` key.
 
-Full config examples for each client live in the [docs site](https://vss96.github.io/ohara/mcp-clients.html).
+Full config examples for each client live in the [docs site](https://vsslog.dev/ohara/mcp-clients.html).
 
 The server reads the current working directory of the spawning client
 session as the repo to query. Run `ohara index <repo>` once to bootstrap, then
@@ -215,7 +219,7 @@ recovery commands:
   rebuild.
 
 Full design + the per-verdict table live in
-[`docs-book/src/architecture/indexing.md`](https://vss96.github.io/ohara/architecture/indexing.html#index-compatibility-v07).
+[`docs-book/src/architecture/indexing.md`](https://vsslog.dev/ohara/architecture/indexing.html#index-compatibility-v07).
 
 ## Layout
 
