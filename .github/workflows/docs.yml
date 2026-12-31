@@ -28,7 +28,7 @@ jobs:
 
       - name: Build the site
         id: docs
-        uses: vss-island/kozuki@16c541b7f77da4c5a14c0a2d3be2e32384dd7e55
+        uses: vss-island/kozuki@bb5866e79d9972db2ca7c87507948e581cf65459
 
       - name: Configure Pages
         uses: actions/configure-pages@v5
