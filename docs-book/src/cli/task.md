@@ -205,7 +205,9 @@ and leave the task `awaiting_approval` with the note `approval prompt
 interrupted`; approve it later with `ohara task approve <ID>`.
 
 While an agent runs, its process group id is kept in a `<log>.pgid` file
-next to its transcript under the task directory.
+next to its transcript under the task directory, with an id of the current
+boot. After a reboot the file is ignored: the group id may belong to another
+program by then.
 
 > **Phase 1 limitation:** if `ohara` itself is killed with SIGKILL (or
 > crashes hard), it cannot clean up, and an agent it started may keep

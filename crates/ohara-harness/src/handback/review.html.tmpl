@@ -63,11 +63,11 @@ dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
       el("strong", "", s.name), el("span", "muted", s.tests_run == null ? "" : " - " + s.tests_run + " tests")));
   });
 
+  var settled = data.decisions.filter(function (d) { return d.state === "settled"; });
   var children = {};
-  data.decisions.forEach(function (d) {
+  settled.forEach(function (d) {
     d.parent_ids.forEach(function (p) { children[p] = (children[p] || 0) + 1; });
   });
-  var settled = data.decisions.filter(function (d) { return d.state === "settled"; });
   settled.sort(function (a, b) {
     return rank[a.cost_if_wrong] - rank[b.cost_if_wrong] || (children[b.id] || 0) - (children[a.id] || 0);
   });
