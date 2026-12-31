@@ -2432,6 +2432,7 @@ dependencies = [
  "ohara-harness",
  "ohara-parse",
  "ohara-storage",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
