@@ -196,6 +196,15 @@ fn is_github(url: &str) -> bool {
     host.eq_ignore_ascii_case("github.com")
 }
 
+/// True when `origin` is fetched from GitHub and every URL a push to it goes
+/// to is on GitHub too (a `pushurl` may point elsewhere).
+fn origin_is_github(git: &Git) -> bool {
+    let push = git.push_urls("origin");
+    git.remote_url("origin").is_some_and(|url| is_github(&url))
+        && !push.is_empty()
+        && push.iter().all(|url| is_github(url))
+}
+
 /// Quote `arg` for display so a pasted command means what it runs.
 fn quote(arg: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:=@+,".contains(c);
@@ -293,8 +302,8 @@ fn commands(branch: &str, base: &str, title: &str, body: &str) -> [(&'static str
 /// kept, `ohara/<id>-<n>`; each [`Delivery::note`] says why.
 ///
 /// With [`PrMode::LocalOnly`], or a task created without `--push`, or no
-/// GitHub `origin`, or a base commit `origin` does not have yet, nothing
-/// leaves the machine: each [`Delivery`] carries the exact `git push` / `gh pr
+/// GitHub `origin` (for fetch and push alike), or a base commit `origin` does
+/// not have yet, nothing leaves the machine: each [`Delivery`] carries the exact `git push` / `gh pr
 /// create --draft` commands to run (and, for an unpushed base, a note saying
 /// why). Otherwise each branch is pushed and a draft PR is opened against the
 /// previous branch (the first against the remote branch holding the base:
@@ -325,9 +334,7 @@ pub fn publish_with(
         return Ok(Vec::new());
     };
     let (naming, mut note) = choose_naming(git, task, last)?;
-    let mut github = pr == PrMode::Draft
-        && task.push
-        && git.remote_url("origin").is_some_and(|url| is_github(&url));
+    let mut github = pr == PrMode::Draft && task.push && origin_is_github(git);
     let notes = git
         .cwd()
         .parent()

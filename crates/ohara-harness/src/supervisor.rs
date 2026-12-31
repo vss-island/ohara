@@ -17,7 +17,9 @@ mod prompt;
 mod records;
 mod resume;
 
-pub use deliver::{HANDBACK_BRANCHES, HANDBACK_NOTE, LAST_CHECK, REVIEW_HTML, SUMMARY};
+pub use deliver::{
+    HANDBACK_BRANCHES, HANDBACK_NOTE, HANDED_BACK, LAST_CHECK, REVIEW_HTML, SUMMARY,
+};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -234,8 +236,22 @@ impl Supervisor {
     /// `"deadline"` or `"cost ceiling"`), `Aborted`, or in whatever state
     /// `stop` set.
     pub async fn run(&self, id: &TaskId) -> Result<TaskState> {
+        self.supervise(id, TaskState::Running).await
+    }
+
+    /// Hand back a `Stopped` task that no supervisor runs (its supervisor
+    /// died, or was interrupted before handing back): undo the interrupted
+    /// round and deliver the last checkpoint. No agent runs and no check is
+    /// started, since `drive` sees the stop before its first phase. A task in
+    /// any other state is returned as is.
+    pub async fn hand_back_stopped(&self, id: &TaskId) -> Result<TaskState> {
+        self.supervise(id, TaskState::Stopped).await
+    }
+
+    /// [`Self::run`] for a task in state `from`.
+    async fn supervise(&self, id: &TaskId, from: TaskState) -> Result<TaskState> {
         let task = self.task(id).await?;
-        if task.state != TaskState::Running {
+        if task.state != from {
             return Ok(task.state);
         }
         let frozen = match task.contract_hash {
@@ -288,7 +304,7 @@ impl Supervisor {
             builder: start.recheck,
             tree: None,
             failed_builds: 0,
-            baseline: None,
+            baseline: start.baseline,
         };
         tracing::info!(task = %id, round, checkpoint = %run.checkpoint, "supervisor starting");
         let end = self.drive(&mut run, first).await?;

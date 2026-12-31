@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use ohara_core::task::decision::{CostIfWrong, DecisionId, DecisionRecord, DecisionState};
-use ohara_core::task::{StepRecord, StepState, TaskRecord, TaskState};
+use ohara_core::task::{StepRecord, TaskRecord, TaskState};
 
 use super::Delivery;
 use crate::contract::check::SavedCheck;
@@ -120,18 +120,17 @@ fn rank(c: CostIfWrong) -> u8 {
 }
 
 /// Settled decisions, most consequential first: `cost_if_wrong` high to low,
-/// then by how many later decisions list the decision as a parent.
+/// then by how many settled decisions list the decision as a parent (a
+/// rejected one built nothing on it).
 pub fn trail(decisions: &[DecisionRecord]) -> Vec<&DecisionRecord> {
-    let mut children: HashMap<DecisionId, usize> = HashMap::new();
-    for d in decisions {
-        for p in &d.parent_ids {
-            *children.entry(*p).or_default() += 1;
-        }
-    }
     let mut settled: Vec<&DecisionRecord> = decisions
         .iter()
         .filter(|d| d.state == DecisionState::Settled)
         .collect();
+    let mut children: HashMap<DecisionId, usize> = HashMap::new();
+    for p in settled.iter().flat_map(|d| &d.parent_ids) {
+        *children.entry(*p).or_default() += 1;
+    }
     settled.sort_by_key(|d| {
         (
             rank(d.cost_if_wrong),
@@ -164,7 +163,7 @@ fn run_started(steps: &[StepRecord]) -> Option<chrono::DateTime<chrono::Utc>> {
         .min()
 }
 
-fn header(task: &TaskRecord, steps: &[StepRecord], out: &mut String) {
+fn header(task: &TaskRecord, steps: &[StepRecord], costless: &Costless, out: &mut String) {
     let _ = writeln!(out, "## Outcome\n\n{}\n", inline(&task.outcome.0, 400));
     let _ = writeln!(out, "- State: {}", task.state.as_str());
     let time = match (run_started(steps), task.finished_at) {
@@ -189,11 +188,12 @@ fn header(task: &TaskRecord, steps: &[StepRecord], out: &mut String) {
         None => "no ceiling".to_string(),
     };
     let _ = writeln!(out, "- Cost: {} cents used, {ceiling}", task.cost_spent.0);
+    // Keyed on the runtime's kind: a claude step killed before it reported
+    // is not "unknown cost" the way every codex run is.
     let mut unknown: Vec<&str> = steps
         .iter()
-        .filter(|s| s.cost.is_none() && s.state != StepState::Running)
+        .filter(|s| costless.contains(&s.runtime))
         .map(|s| s.runtime.0.as_str())
-        .filter(|r| !r.is_empty())
         .collect();
     unknown.sort_unstable();
     unknown.dedup();
@@ -360,6 +360,10 @@ fn delivered(deliveries: &[Delivery], out: &mut String) {
     }
 }
 
+/// Configured runtimes whose kind reports no cost (`codex`, `agy`,
+/// `generic`): their steps' cost is unknown, not merely unreported.
+pub type Costless = std::collections::BTreeSet<ohara_core::task::RuntimeName>;
+
 /// Render the Markdown summary: outcome, script results, rubric, decision
 /// trail, rejected decisions, failovers, and (when timed out) what was not
 /// done. `rubrics` come from the frozen contract; `check` is the newest check
@@ -371,9 +375,10 @@ pub fn summary(
     check: Option<&SavedCheck>,
     rubrics: &[Rubric],
     deliveries: &[Delivery],
+    costless: &Costless,
 ) -> String {
     let mut out = String::new();
-    header(task, steps, &mut out);
+    header(task, steps, costless, &mut out);
     scripts(check, &mut out);
     rubric(rubrics, &mut out);
     decisions_section(decisions, &mut out);
@@ -387,6 +392,13 @@ pub fn summary(
 mod tests {
     use super::super::test_fixtures::{decision, step, task};
     use super::*;
+
+    fn costless(names: &[&str]) -> Costless {
+        names
+            .iter()
+            .map(|n| ohara_core::task::RuntimeName((*n).into()))
+            .collect()
+    }
     use crate::contract::check::{CheckReport, ScriptResult};
     use ohara_core::task::decision::{CostIfWrong, DecisionState};
     use ohara_core::task::TaskState;
@@ -432,11 +444,33 @@ mod tests {
             Some(&report()),
             &[],
             &[],
+            &Costless::default(),
         );
         let pos = |s: &str| md.find(s).unwrap_or_else(|| panic!("{s} missing in\n{md}"));
         assert!(pos("high-q") < pos("mid-parent"), "{md}");
         assert!(pos("mid-parent") < pos("mid-plain"), "{md}");
         assert!(pos("mid-plain") < pos("low-q"), "{md}");
+    }
+
+    #[test]
+    fn rejected_children_do_not_raise_their_parent() {
+        let t = task(TaskState::Succeeded);
+        let mid = |q: &str| decision(&t, q, CostIfWrong::Medium, DecisionState::Settled);
+        let (dropped, built_on) = (mid("children-rejected"), mid("child-settled"));
+        let child = |parent: &DecisionRecord, state| {
+            let mut c = decision(&t, "child", CostIfWrong::Low, state);
+            c.parent_ids = vec![parent.id];
+            c
+        };
+        let all = [
+            child(&dropped, DecisionState::Rejected),
+            child(&dropped, DecisionState::Rejected),
+            child(&built_on, DecisionState::Settled),
+            dropped.clone(),
+            built_on.clone(),
+        ];
+        let order: Vec<_> = trail(&all).iter().map(|d| d.id).collect();
+        assert_eq!(order[..2], [built_on.id, dropped.id]);
     }
 
     #[test]
@@ -472,7 +506,15 @@ mod tests {
             ..step(&t, 0, "claude", None)
         };
         let unpriced = step(&t, 1, "my-generic", None);
-        let md = summary(&t, &[priced, unpriced], &[], Some(&report()), &[], &[]);
+        let md = summary(
+            &t,
+            &[priced, unpriced],
+            &[],
+            Some(&report()),
+            &[],
+            &[],
+            &costless(&["my-generic"]),
+        );
         assert!(md.contains("Cost unknown"), "{md}");
         assert!(md.contains("my-generic"), "{md}");
         assert!(!md.contains("unknown for claude"), "{md}");
@@ -481,7 +523,32 @@ mod tests {
             cost: Some(ohara_core::task::CostCents(5)),
             ..step(&t2, 0, "claude", None)
         };
-        let md = summary(&t2, &[only], &[], Some(&report()), &[], &[]);
+        let md = summary(
+            &t2,
+            &[only],
+            &[],
+            Some(&report()),
+            &[],
+            &[],
+            &costless(&["my-generic"]),
+        );
+        assert!(!md.contains("Cost unknown"), "{md}");
+        // A claude step killed before it could report its cost: claude
+        // still reports cost, so it is not "unknown".
+        let t3 = task(TaskState::Stopped);
+        let killed = StepRecord {
+            state: ohara_core::task::StepState::Aborted,
+            ..step(&t3, 0, "claude", None)
+        };
+        let md = summary(
+            &t3,
+            &[killed],
+            &[],
+            Some(&report()),
+            &[],
+            &[],
+            &costless(&["my-generic"]),
+        );
         assert!(!md.contains("Cost unknown"), "{md}");
     }
 
@@ -494,7 +561,15 @@ mod tests {
             pass_mark: 3,
             scale_max: 5,
         };
-        let md = summary(&t, &[], &[], Some(&report()), &[rubric], &[]);
+        let md = summary(
+            &t,
+            &[],
+            &[],
+            Some(&report()),
+            &[rubric],
+            &[],
+            &costless(&["my-generic"]),
+        );
         assert!(md.contains("readable"), "{md}");
         assert!(md.contains("not scored in phase 1"), "{md}");
     }
@@ -518,7 +593,15 @@ mod tests {
         let mut failing = report();
         failing.report.satisfied = false;
         failing.report.scripts[0].passed = false;
-        let md = summary(&t, &steps, &[d, r], Some(&failing), &[], &[]);
+        let md = summary(
+            &t,
+            &steps,
+            &[d, r],
+            Some(&failing),
+            &[],
+            &[],
+            &costless(&["my-generic"]),
+        );
         assert!(!md.contains("\n## injected"), "{md}");
         assert!(!md.contains("@everyone"), "{md}");
         assert!(md.len() < 4000, "{}", md.len());
@@ -526,7 +609,7 @@ mod tests {
         assert!(md.contains("claude") && md.contains("codex"), "{md}");
         assert!(md.contains("Not done"), "{md}");
         assert!(md.contains("Script results (round 2)"), "{md}");
-        let none = summary(&t, &[], &[], None, &[], &[]);
+        let none = summary(&t, &[], &[], None, &[], &[], &costless(&["my-generic"]));
         assert!(
             none.contains("No check result for the final checkpoint"),
             "{none}"

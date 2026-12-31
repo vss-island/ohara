@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use ohara_core::task::Deadline;
@@ -34,7 +35,8 @@ const READ_CHUNK: usize = 8 * 1024;
 /// cancelled run (supervisor timeout, Ctrl-C) would otherwise orphan the
 /// agent's workers. Synchronous on purpose: `Drop` cannot await.
 ///
-/// While armed it also keeps a `<transcript>.pgid` file naming the group, so
+/// While armed it also keeps a `<transcript>.pgid` file naming the group (and,
+/// on a second line, the boot it was started in, when that is known), so
 /// a later `resume` can see an agent that outlived its supervisor (one killed
 /// with SIGKILL never runs this drop).
 struct GroupKill {
@@ -46,7 +48,8 @@ impl GroupKill {
     fn arm(pid: Option<u32>, transcript: &Path) -> Self {
         let file = pid.and_then(|pid| {
             let file = pgid_file(transcript);
-            match std::fs::write(&file, format!("{pid}\n")) {
+            let boot = boot_id().unwrap_or_default();
+            match std::fs::write(&file, format!("{pid}\n{boot}\n")) {
                 Ok(()) => Some(file),
                 Err(e) => {
                     tracing::warn!("cannot record agent process group {pid}: {e}");
@@ -94,7 +97,9 @@ impl GroupKill {
 
 /// Process groups of agents (or scripts) started under `dir` that are still
 /// alive, found through the `<log>.pgid` files [`run_streaming`] keeps while
-/// a group may live. Files of groups that are gone are removed.
+/// a group may live. Files of groups that are gone are removed, and so are
+/// files written before the last reboot: no agent survives one, so a group
+/// with that id now belongs to some other program.
 pub fn live_agent_groups(dir: &Path) -> Vec<u32> {
     let mut found = Vec::new();
     let mut files = Vec::new();
@@ -102,7 +107,7 @@ pub fn live_agent_groups(dir: &Path) -> Vec<u32> {
     for file in files {
         let pgid = std::fs::read_to_string(&file)
             .ok()
-            .and_then(|t| t.trim().parse::<u32>().ok());
+            .and_then(|t| parse_pgid_file(&t, boot_id()));
         match pgid.filter(|p| group_alive(*p)) {
             Some(p) => found.push(p),
             None => {
@@ -111,6 +116,41 @@ pub fn live_agent_groups(dir: &Path) -> Vec<u32> {
         }
     }
     found
+}
+
+/// The group a pgid file names, unless it was recorded in a boot other than
+/// `boot`. When either boot is unknown the group counts: refusing to resume
+/// is safer than letting two agents share a worktree.
+fn parse_pgid_file(text: &str, boot: Option<&str>) -> Option<u32> {
+    let mut lines = text.lines().map(str::trim);
+    let pgid = lines.next()?.parse().ok()?;
+    let recorded = lines.next().filter(|l| !l.is_empty());
+    match (recorded, boot) {
+        (Some(then), Some(now)) if then != now => None,
+        _ => Some(pgid),
+    }
+}
+
+/// An id that changes at every reboot: Linux's `boot_id`, macOS's
+/// `kern.bootsessionuuid`. `None` where neither can be read.
+fn boot_id() -> Option<&'static str> {
+    static ID: OnceLock<Option<String>> = OnceLock::new();
+    ID.get_or_init(|| {
+        let raw = match cfg!(target_os = "macos") {
+            true => std::process::Command::new("/usr/sbin/sysctl")
+                .args(["-n", "kern.bootsessionuuid"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()),
+            false => std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok(),
+        };
+        raw.map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+    })
+    .as_deref()
 }
 
 /// `<transcript>.pgid`.
@@ -476,6 +516,51 @@ mod tests {
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
+    }
+
+    /// A live process group that is not an agent's, as after a pid is reused.
+    fn unrelated_group() -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_group_recorded_before_a_reboot_is_not_an_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut other = unrelated_group();
+        let file = dir.path().join("round-1.log.pgid");
+        std::fs::write(&file, format!("{}\nan-earlier-boot\n", other.id())).unwrap();
+        let found = live_agent_groups(dir.path());
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert!(found.is_empty(), "{found:?}");
+        assert!(!file.exists(), "the stale record is dropped");
+    }
+
+    #[test]
+    fn a_pgid_file_counts_unless_its_boot_is_known_to_be_over() {
+        assert_eq!(parse_pgid_file("7\nb1\n", Some("b1")), Some(7));
+        assert_eq!(parse_pgid_file("7\nb1\n", Some("b2")), None);
+        assert_eq!(parse_pgid_file("7\n", Some("b2")), Some(7));
+        assert_eq!(parse_pgid_file("7\n\n", Some("b2")), Some(7));
+        assert_eq!(parse_pgid_file("7\nb1\n", None), Some(7));
+        assert_eq!(parse_pgid_file("junk\n", Some("b1")), None);
+    }
+
+    #[test]
+    fn a_group_recorded_in_this_boot_is_still_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = unrelated_group();
+        let pid = agent.id();
+        let guard = GroupKill::arm(Some(pid), &dir.path().join("round-1.log"));
+        let found = live_agent_groups(dir.path());
+        drop(guard);
+        agent.wait().unwrap();
+        assert_eq!(found, [pid]);
     }
 
     #[tokio::test]

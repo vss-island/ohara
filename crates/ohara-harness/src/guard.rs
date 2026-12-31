@@ -5,7 +5,7 @@ mod weakening;
 
 use std::path::PathBuf;
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
 use crate::contract::{normalize_glob, Contract};
 use crate::error::{Error, Result};
@@ -141,9 +141,9 @@ fn evaluate(
 }
 
 /// Add to `c.protected_paths` every file its scripts name (`python
-/// check.py`, `./scripts/check.sh`) that is tracked at `HEAD` of the
-/// worktree `git` is rooted at and not protected already; a tracked symlink
-/// also protects its target. Run at approval, before the contract is frozen,
+/// check.py`, `./scripts/check.sh`, `bash check`) that is tracked at `HEAD`
+/// of the worktree `git` is rooted at and not protected already; a tracked
+/// symlink also protects its target. Run at approval, before the contract is frozen,
 /// so the frozen contract (and its hash) carries them and the user sees them
 /// in the approval report. The paths are added glob-escaped, so a name such
 /// as `check[ab].py` matches only itself. Returns the patterns added.
@@ -153,7 +153,7 @@ fn evaluate(
 /// links, linked to a directory or linked outside the worktree is refused.
 pub fn protect_script_files(c: &mut Contract, git: &Git) -> Result<Vec<String>> {
     let root = std::fs::canonicalize(git.cwd())?;
-    let covered = glob_set(c.protected_paths.iter().map(|g| normalize_glob(g)))?;
+    let covered = glob_set(c.protected_paths.iter().map(|g| normalize_glob(g)), false)?;
     let mut added: Vec<String> = Vec::new();
     for path in implicit::script_paths(c) {
         implicit::refuse_linked_dirs(&root, &path)?;
@@ -161,6 +161,11 @@ pub fn protect_script_files(c: &mut Contract, git: &Git) -> Result<Vec<String>> 
         let tracked = git.run_raw(&["ls-files", "-z", "--", &spec], None)?;
         let is_tracked = tracked.split(|b| *b == 0).any(|p| p == path.as_bytes());
         if !is_tracked {
+            continue;
+        }
+        // A bare word (`cargo test`) that is a link to a directory is far more
+        // likely a subcommand than a script file.
+        if !path.contains(['/', '.']) && root.join(&path).is_dir() {
             continue;
         }
         let target = implicit::link_target(&root, &path)?;
@@ -178,11 +183,18 @@ pub fn protect_script_files(c: &mut Contract, git: &Git) -> Result<Vec<String>> 
 /// Everything the guard protects for one contract.
 struct Protection {
     /// Any change to these is a violation: the contract's own list (which
-    /// approval extends with the files its scripts name), the harness's
-    /// files and build manifests.
+    /// approval extends with the files its scripts name) and the harness's
+    /// files.
     paths: GlobSet,
-    /// Lockfiles: changing or deleting one is a violation, creating is not.
+    /// Build manifests and runner configs, in any case (`makefile` shadows
+    /// `Makefile`): any change is a violation.
+    manifests: GlobSet,
+    /// Lockfiles, in any case: changing or deleting one is a violation,
+    /// creating is not.
     locks: GlobSet,
+    /// The contract's `allow_manifest_edits`: manifests and lockfiles the
+    /// user let the builder change. It never lifts `paths`.
+    allowed: GlobSet,
 }
 
 impl Protection {
@@ -191,26 +203,36 @@ impl Protection {
             .protected_paths
             .iter()
             .map(|g| normalize_glob(g))
-            .chain(implicit::ALWAYS.map(str::to_string))
-            .chain(implicit::MANIFESTS.map(str::to_string));
+            .chain(implicit::ALWAYS.map(str::to_string));
         Ok(Self {
-            paths: glob_set(named)?,
-            locks: glob_set(implicit::LOCKFILES.map(str::to_string))?,
+            paths: glob_set(named, false)?,
+            manifests: glob_set(implicit::MANIFESTS.map(str::to_string), true)?,
+            locks: glob_set(implicit::LOCKFILES.map(str::to_string), true)?,
+            allowed: glob_set(
+                c.allow_manifest_edits.iter().map(|g| normalize_glob(g)),
+                false,
+            )?,
         })
     }
 
     fn covers(&self, f: &FileChange) -> bool {
-        self.paths.is_match(&f.path) || (f.before.is_some() && self.locks.is_match(&f.path))
+        let manifest = self.manifests.is_match(&f.path)
+            || (f.before.is_some() && self.locks.is_match(&f.path));
+        self.paths.is_match(&f.path) || (manifest && !self.allowed.is_match(&f.path))
     }
 }
 
-fn glob_set(patterns: impl IntoIterator<Item = String>) -> Result<GlobSet> {
+fn glob_set(patterns: impl IntoIterator<Item = String>, any_case: bool) -> Result<GlobSet> {
     let mut b = GlobSetBuilder::new();
     for g in patterns {
         // Each pattern also protects everything beneath it, so a bare
         // directory name covers its contents.
         for p in [g.clone(), format!("{g}/**")] {
-            b.add(Glob::new(&p).map_err(|e| Error::Guard(format!("protected path {p}: {e}")))?);
+            let glob = GlobBuilder::new(&p)
+                .case_insensitive(any_case)
+                .build()
+                .map_err(|e| Error::Guard(format!("protected path {p}: {e}")))?;
+            b.add(glob);
         }
     }
     b.build()

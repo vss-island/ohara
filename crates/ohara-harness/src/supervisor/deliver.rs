@@ -18,6 +18,11 @@ pub use crate::handback::reports::{LAST_CHECK, REVIEW_HTML, SUMMARY};
 /// under the task directory. The CLI prints it.
 pub const HANDBACK_NOTE: &str = "handback.txt";
 
+/// Present under the task directory once the task was handed back, until it
+/// is resumed. Unlike [`SUMMARY`], neither a resume nor `ohara task review`
+/// makes it say something untrue.
+pub const HANDED_BACK: &str = "handed-back";
+
 /// The increment branch names hand-back created, one per line, so `task
 /// show` can say where the work went once the working branch is replaced.
 pub const HANDBACK_BRANCHES: &str = "branches.txt";
@@ -78,6 +83,7 @@ impl Supervisor {
             check.as_ref(),
             rubrics,
             &[],
+            self.runner.costless(),
         );
         let (note, deliveries) = match self.cut_and_publish(run, &task, &steps, &draft).await {
             Ok(done) => done,
@@ -90,7 +96,7 @@ impl Supervisor {
             }
         };
         save_deliveries(&run.task_dir, &deliveries);
-        if let Err(e) = write_reports(
+        let reported = write_reports(
             &run.task_dir,
             &task,
             &steps,
@@ -98,7 +104,10 @@ impl Supervisor {
             check.as_ref(),
             rubrics,
             &deliveries,
-        ) {
+            self.runner.costless(),
+        )
+        .and_then(|()| Ok(std::fs::write(run.task_dir.join(HANDED_BACK), "")?));
+        if let Err(e) = reported {
             tracing::warn!(task = %run.id, error = %e, "could not write the hand-back reports");
         }
         let path = run.task_dir.join(HANDBACK_NOTE);
