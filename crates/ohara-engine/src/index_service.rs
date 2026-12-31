@@ -301,7 +301,7 @@ impl IndexService {
 /// Metadata describing the engine's live embedder (model id, dimension)
 /// plus the current chunker / parser / reranker versions.
 fn live_runtime_metadata(engine: &RetrievalEngine, mode: EmbedMode) -> RuntimeIndexMetadata {
-    let embedder = engine.embedder();
+    let embedder = engine.indexing_embedder();
     runtime_metadata_from(
         embedder.model_id(),
         u32::try_from(embedder.dimension()).unwrap_or(u32::MAX),
@@ -452,7 +452,7 @@ async fn index_locked(engine: &RetrievalEngine, handle: &RepoHandle) -> crate::R
         ohara_parse::GitSymbolSource::open_at(&handle.repo_path, &head)
             .map_err(|e| EngineError::Git(format!("open symbol source: {e:#}")))?,
     );
-    let indexer = Indexer::new(store.storage.clone(), engine.embedder())
+    let indexer = Indexer::new(store.storage.clone(), engine.indexing_embedder())
         .with_runtime_metadata(runtime)
         .with_atomic_symbol_extractor(Arc::new(ohara_parse::TreeSitterAtomicExtractor))
         .with_repo_root(handle.repo_path.clone())
