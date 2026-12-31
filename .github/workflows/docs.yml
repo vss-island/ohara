@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "docs-book/**"
+      - "kozuki.toml"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 
@@ -21,23 +22,13 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache mdbook
-        id: cache-mdbook
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/bin/mdbook
-          key: mdbook-0.5.2
-
-      - name: Install mdbook
-        if: steps.cache-mdbook.outputs.cache-hit != 'true'
-        run: cargo install mdbook --version 0.5.2 --locked
-
-      - name: Build book
-        run: mdbook build docs-book
+      - name: Build the site
+        id: docs
+        uses: vss-island/kozuki@fcb2894867f6b4784b2ff1616feba1b97c670d4e
 
       - name: Configure Pages
         uses: actions/configure-pages@v5
@@ -47,11 +38,11 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: docs-book/book
+          path: ${{ steps.docs.outputs.path }}
 
   deploy:
     needs: build
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

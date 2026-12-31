@@ -1,0 +1,18 @@
+# The documentation as a website, made by https://github.com/vss-island/kozuki
+title = "ohara"
+tagline = "Ask your git history how something was done before, and why the code looks the way it does. Local, and made for AI coding assistants."
+repo = "https://github.com/vss-island/ohara"
+source = "docs-book/src"
+out = "docs-book/book"
+base = "/ohara/"
+
+[[action]]
+label = "Install"
+page = "install.md"
+
+[[action]]
+label = "Quickstart"
+page = "quickstart.md"
+
+[redirect]
+"introduction.html" = "index.md"

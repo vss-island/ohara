@@ -69,7 +69,8 @@ Three GitHub Actions workflows under `.github/workflows/`:
 - `release.yml` — cargo-dist-driven release pipeline. Builds the
   per-platform binaries, generates the curl-pipe-sh installer, and
   attaches both to the GitHub Release on every tag.
-- `docs.yml` — builds this mdBook site and deploys to GitHub Pages
+- `docs.yml` — builds this site with [Kozuki](https://github.com/vss-island/kozuki)
+  and deploys it to GitHub Pages
   on every push to `main`.
 - `perf.yml` — runs the `tests/perf` harness on a schedule + on
   PRs that touch retrieval-quality code paths.
