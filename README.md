@@ -3,6 +3,7 @@
 [![Documentation](https://img.shields.io/badge/docs-vsslog.dev-blue)](https://vsslog.dev/ohara/)
 [![CI status](https://github.com/vss-island/ohara/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/vss-island/ohara/actions/workflows/ci.yml?query=branch%3Amain)
 [![Latest release](https://img.shields.io/github/v/release/vss-island/ohara)](https://github.com/vss-island/ohara/releases/latest)
+[![Language: Rust](https://img.shields.io/badge/language-Rust-b7410e?logo=rust&logoColor=white)](https://www.rust-lang.org)
 
 <p align="center">
   <img src="docs/img/ohara-tree.webp" alt="Ohara, with the Tree of Knowledge" width="640" />
