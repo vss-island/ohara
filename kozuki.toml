@@ -4,6 +4,7 @@ tagline = "Ask your git history how something was done before, and why the code 
 repo = "https://github.com/vss-island/ohara"
 source = "docs-book/src"
 out = "docs-book/book"
+address = "https://vsslog.dev/ohara/"
 base = "/ohara/"
 theme = "docs-book/src/theme.blood"
 
