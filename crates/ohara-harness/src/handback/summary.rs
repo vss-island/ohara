@@ -120,18 +120,17 @@ fn rank(c: CostIfWrong) -> u8 {
 }
 
 /// Settled decisions, most consequential first: `cost_if_wrong` high to low,
-/// then by how many later decisions list the decision as a parent.
+/// then by how many settled decisions list the decision as a parent (a
+/// rejected one built nothing on it).
 pub fn trail(decisions: &[DecisionRecord]) -> Vec<&DecisionRecord> {
-    let mut children: HashMap<DecisionId, usize> = HashMap::new();
-    for d in decisions {
-        for p in &d.parent_ids {
-            *children.entry(*p).or_default() += 1;
-        }
-    }
     let mut settled: Vec<&DecisionRecord> = decisions
         .iter()
         .filter(|d| d.state == DecisionState::Settled)
         .collect();
+    let mut children: HashMap<DecisionId, usize> = HashMap::new();
+    for p in settled.iter().flat_map(|d| &d.parent_ids) {
+        *children.entry(*p).or_default() += 1;
+    }
     settled.sort_by_key(|d| {
         (
             rank(d.cost_if_wrong),
@@ -451,6 +450,27 @@ mod tests {
         assert!(pos("high-q") < pos("mid-parent"), "{md}");
         assert!(pos("mid-parent") < pos("mid-plain"), "{md}");
         assert!(pos("mid-plain") < pos("low-q"), "{md}");
+    }
+
+    #[test]
+    fn rejected_children_do_not_raise_their_parent() {
+        let t = task(TaskState::Succeeded);
+        let mid = |q: &str| decision(&t, q, CostIfWrong::Medium, DecisionState::Settled);
+        let (dropped, built_on) = (mid("children-rejected"), mid("child-settled"));
+        let child = |parent: &DecisionRecord, state| {
+            let mut c = decision(&t, "child", CostIfWrong::Low, state);
+            c.parent_ids = vec![parent.id];
+            c
+        };
+        let all = [
+            child(&dropped, DecisionState::Rejected),
+            child(&dropped, DecisionState::Rejected),
+            child(&built_on, DecisionState::Settled),
+            dropped.clone(),
+            built_on.clone(),
+        ];
+        let order: Vec<_> = trail(&all).iter().map(|d| d.id).collect();
+        assert_eq!(order[..2], [built_on.id, dropped.id]);
     }
 
     #[test]
