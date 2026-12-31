@@ -318,6 +318,15 @@ impl Git {
         Some(out.trim().to_string())
     }
 
+    /// Every URL a push to remote `name` goes to: its `pushurl`s when set,
+    /// else its `url`s, with URL rewrites applied. Empty when the remote is
+    /// not configured.
+    pub fn push_urls(&self, name: &str) -> Vec<String> {
+        self.run(&["remote", "get-url", "--push", "--all", name])
+            .map(|out| out.lines().map(|l| l.trim().to_string()).collect())
+            .unwrap_or_default()
+    }
+
     /// The remote's default branch (`origin/HEAD`), if known.
     pub fn default_branch(&self) -> Option<String> {
         let out = self

@@ -141,9 +141,9 @@ fn evaluate(
 }
 
 /// Add to `c.protected_paths` every file its scripts name (`python
-/// check.py`, `./scripts/check.sh`) that is tracked at `HEAD` of the
-/// worktree `git` is rooted at and not protected already; a tracked symlink
-/// also protects its target. Run at approval, before the contract is frozen,
+/// check.py`, `./scripts/check.sh`, `bash check`) that is tracked at `HEAD`
+/// of the worktree `git` is rooted at and not protected already; a tracked
+/// symlink also protects its target. Run at approval, before the contract is frozen,
 /// so the frozen contract (and its hash) carries them and the user sees them
 /// in the approval report. The paths are added glob-escaped, so a name such
 /// as `check[ab].py` matches only itself. Returns the patterns added.
@@ -161,6 +161,11 @@ pub fn protect_script_files(c: &mut Contract, git: &Git) -> Result<Vec<String>> 
         let tracked = git.run_raw(&["ls-files", "-z", "--", &spec], None)?;
         let is_tracked = tracked.split(|b| *b == 0).any(|p| p == path.as_bytes());
         if !is_tracked {
+            continue;
+        }
+        // A bare word (`cargo test`) that is a link to a directory is far more
+        // likely a subcommand than a script file.
+        if !path.contains(['/', '.']) && root.join(&path).is_dir() {
             continue;
         }
         let target = implicit::link_target(&root, &path)?;

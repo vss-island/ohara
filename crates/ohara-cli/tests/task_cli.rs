@@ -1753,3 +1753,46 @@ async fn stop_with_no_supervisor_hands_back_without_running_an_agent() {
         .unwrap_err();
     assert!(err.to_string().contains("already stopped"), "{err}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_hands_back_again_after_a_resume_and_ctrl_c() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let now = Utc::now();
+    let t = approved(&env, now).await;
+    let later = now + Duration::seconds(120);
+    let store = Arc::new(SqliteTaskStore::open_default().await.unwrap());
+    let (runner, _) = watching_runner();
+    stop_and_hand_back(store.clone(), runner, &t.id, later, &mut Vec::new())
+        .await
+        .unwrap();
+
+    prepare_resume(&*store, &t.id, later).await.unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let ctrl_c = entered.clone();
+    supervise_until(
+        store.clone(),
+        hanging_builder(entered),
+        &t.id,
+        &mut Vec::new(),
+        async move { ctrl_c.notified().await },
+    )
+    .await
+    .unwrap();
+
+    // The first hand-back's summary.md is still there; the new work is not
+    // handed back yet.
+    let (runner, _) = watching_runner();
+    let mut out = Vec::new();
+    stop_and_hand_back(store.clone(), runner, &t.id, later, &mut out)
+        .await
+        .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("handed back here"), "{text}");
+
+    let (runner, _) = watching_runner();
+    let err = stop_and_hand_back(store, runner, &t.id, later, &mut Vec::new())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("already stopped"), "{err}");
+}

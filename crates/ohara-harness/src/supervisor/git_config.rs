@@ -8,6 +8,7 @@
 //! aliases, credential helpers, signing programs, URL rewrites and remote
 //! pack programs. Every other key belongs to the user and is left alone.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::error::Result;
@@ -98,21 +99,34 @@ pub(crate) fn sensitive_entries(path: &Path) -> Option<Vec<Entry>> {
     Some(entries)
 }
 
+/// The values of each key, in file order.
+fn by_key(entries: &[Entry]) -> BTreeMap<&str, Vec<&str>> {
+    let mut map: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (k, v) in entries {
+        map.entry(k).or_default().push(v);
+    }
+    map
+}
+
 /// Put the sensitive entries of the config file at `path` back to `before`,
-/// leaving every other key as it is now. A section emptied by the removal is
-/// dropped too.
+/// leaving every other key as it is now. Only keys whose values differ are
+/// rewritten, so the user's own settings are never removed on the way. A
+/// section emptied by the removal is dropped too.
 pub(crate) fn restore_sensitive(path: &Path, now: &[Entry], before: &[Entry]) -> Result<()> {
     let git = git_at(path);
     let file = file_arg(path);
-    let mut keys: Vec<&str> = now.iter().map(|(k, _)| k.as_str()).collect();
-    keys.dedup();
-    for key in &keys {
+    let (now, before) = (by_key(now), by_key(before));
+    let changed = |key: &&str| now.get(key) != before.get(key);
+    let removed: Vec<&str> = now.keys().copied().filter(changed).collect();
+    for key in &removed {
         git.run(&["config", "--file", &file, "--unset-all", key])?;
     }
-    for (key, value) in before {
-        git.run(&["config", "--file", &file, "--add", key, value])?;
+    for key in before.keys().copied().filter(changed) {
+        for value in &before[key] {
+            git.run(&["config", "--file", &file, "--add", key, value])?;
+        }
     }
-    for key in keys {
+    for key in removed {
         let Some((section, _)) = key.rsplit_once('.') else {
             continue;
         };
@@ -192,5 +206,37 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("filter"), "{text}");
         assert!(text.contains("url = u"), "{text}");
+    }
+
+    /// A config whose `credential.helper` sits in two separate sections.
+    const REPEATED: &str =
+        "[credential]\n\thelper = a\n[alias]\n\tst = status\n[credential]\n\thelper = b\n";
+
+    #[test]
+    fn restore_never_touches_unchanged_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(&path, REPEATED).unwrap();
+        let before = sensitive_entries(&path).unwrap();
+        let file = file_arg(&path);
+        git_at(&path)
+            .run(&["config", "--file", &file, "core.fsmonitor", "/x"])
+            .unwrap();
+        let now = sensitive_entries(&path).unwrap();
+        restore_sensitive(&path, &now, &before).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), REPEATED);
+    }
+
+    #[test]
+    fn restore_reverts_a_key_repeated_in_separate_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(&path, REPEATED).unwrap();
+        let before = sensitive_entries(&path).unwrap();
+        std::fs::write(&path, REPEATED.replace("helper = b", "helper = evil")).unwrap();
+        let now = sensitive_entries(&path).unwrap();
+        restore_sensitive(&path, &now, &before).unwrap();
+        let after = sensitive_entries(&path).unwrap();
+        assert_eq!(by_key(&after), by_key(&before));
     }
 }

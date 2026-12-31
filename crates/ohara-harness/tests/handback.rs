@@ -475,3 +475,24 @@ fn first_pr_targets_the_source_branch_upstream() {
     let calls = rec.calls();
     assert!(calls[1].contains("--base feature --head"), "{calls:?}");
 }
+
+#[test]
+fn nothing_is_pushed_when_any_push_url_is_not_github() {
+    let github = "https://github.com/x/y.git";
+    let elsewhere = "https://elsewhere.example/x.git";
+    for (urls, expect_calls) in [
+        (vec![elsewhere], false),
+        (vec![github, elsewhere], false),
+        (vec!["git@github.com:x/y.git"], true),
+    ] {
+        let (_d, git, incs, id) = github_task();
+        for url in &urls {
+            git.run(&["config", "--add", "remote.origin.pushurl", url])
+                .unwrap();
+        }
+        let rec = Recorder::default();
+        let got = publish(&git, &pushable(id, &incs), &incs, PrMode::Draft, &rec).unwrap();
+        assert_eq!(!rec.calls().is_empty(), expect_calls, "{urls:?}");
+        assert_eq!(got[0].commands.is_empty(), expect_calls, "{urls:?}");
+    }
+}
