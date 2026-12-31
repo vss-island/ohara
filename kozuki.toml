@@ -5,8 +5,7 @@ repo = "https://github.com/vss-island/ohara"
 source = "docs-book/src"
 out = "docs-book/book"
 base = "/ohara/"
-symbol = "tree"
-theme = "forest"
+theme = "docs-book/src/theme.blood"
 
 [[action]]
 label = "Install"

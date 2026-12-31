@@ -1,0 +1,180 @@
+/// The theme of ohara: the Tree of Knowledge, the great library tree of the island of Ohara, with a town at its foot.
+/// What a theme can do: https://github.com/vss-island/kozuki/blob/main/docs/write/theme.md
+namespace theme
+
+pub fn theme() -> look.Theme {
+    look.forest().showing(tree_of_knowledge())
+}
+
+/// The crown breathes, books fly out of it, and lamps burn in the windows of the library.
+fn tree_of_knowledge() -> look.Symbol {
+    // It keeps the page signs of Kozuki's own tree.
+    let tree = look.tree()
+        .says("The Tree of Knowledge, thousands of years old, stands on a small island with cliffs, a town and bushes. Lamps burn in the windows of the library in its trunk, and books fly out of its crown.")
+        .stands_in([.Trees, .Water])
+    tree.shader = TREE.clone()
+    tree
+}
+
+const TREE: str = r#"
+/* Smooth noise. */
+float no3(vec3 p) {
+  vec3 i = floor(p), f = p - i;
+  f *= f * (3. - 2. * f);
+  vec2 e = vec2(0, 1);
+  return mix(mix(mix(h1(i), h1(i + e.yxx), f.x), mix(h1(i + e.xyx), h1(i + e.yyx), f.x), f.y), mix(mix(h1(i + e.xxy), h1(i + e.yxy), f.x), mix(h1(i + e.xyy), h1(i + 1.), f.x), f.y), f.z);
+}
+
+vec3 at() { return vec3(0, .12, 0); }
+float reach() { return 10.2; }
+
+/* The tree stands on the island, where y = 0. We look down on it a little. */
+vec3 stand(vec3 p) { p.y += .8; p.yz *= rot(.13); p.xz *= rot(.35 + M.x * .25 + sin(T * .12) * .12); return p * 1.12; }
+
+/* An old trunk on wide roots, which opens under the crown. */
+float trunk(vec3 p) {
+  float a = atan(p.z, p.x), y = max(p.y, -.2), foot = exp(-y * 3.4);
+  float r = .4 + .42 * foot + .5 * smoothstep(.7, 1.5, y) + (.035 + .15 * foot) * sin(a * 7. + sin(y * 1.7) * .8) + .014 * sin(a * 23. + y * 3.);
+  return max((length(p.xz) - r) * .58, p.y - 1.6);
+}
+
+/* How far p is from an egg with the radii r. */
+float egg(vec3 p, vec3 r) { float k = length(p / r); return k * (k - 1.) / length(p / (r * r)); }
+
+/* The crown: one huge dome, all of small round clouds of leaves. */
+float crown(vec3 p) {
+  p.y -= 1.62;
+  float far = egg(p, vec3(2.65, p.y < 0. ? 1.2 : 2.05, 2.65)) * .9;
+  if (far > .15) return far;
+  float s = egg(p, vec3(2.1, p.y < 0. ? .45 : 1.45, 2.05)) * .9, open = 1. + O * .06;
+  for (int i = 0; i < 26; i++) {
+    float k = float(i), y = (k + .2) / 26., a = k * 2.4 + .012 * sin(T * .7 + k), r = sqrt(1. - y * y) * open;
+    float b = length(p - vec3(cos(a) * r * 1.95, y * 1.38 + .02 * sin(T + k), sin(a) * r * 1.9)) - .43 - .09 * sin(k * 3.7), h = max(.06 - abs(s - b), 0.);
+    s = min(s, b) - h * h * 4.;
+  }
+  vec3 q = p * 8. + sin(p.zxy * 3.);
+  return (s - .045 * sin(q.x + q.y * .5) * sin(q.y - q.z * .3) * sin(q.z + 1.) - .03 * sin(q.x * 2.7 + q.y) * sin(q.z * 2.9 + q.y * 2.1) - .012 * sin(q.y * 6.1 + q.x) * sin(q.x * 6.7 - q.z)) * .7;
+}
+
+/* The island with its cliffs, and two rocks in the sea beside it. */
+float coast(vec3 p) {
+  float a = atan(p.z, p.x);
+  return length(p.xz) + .1 * sin(a * 3. + 1.) + .07 * sin(a * 7.) + .035 * sin(a * 17. + 2.) + .012 * sin(a * 61.);
+}
+float isle(vec3 p) {
+  float r = length(p.xz), top = p.y + .03 + .16 * smoothstep(.7, 2.4, r) + .05 * smoothstep(1.66, 1.72, r + .1 * sin(atan(p.z, p.x) * 5.));
+  float s = max(top * .7, (coast(p) - 2.42) * .6);
+  vec2 k = p.xz - vec2(-2.45, 1.1), l = p.xz - vec2(2.6, .8);
+  return min(s, max(min(length(k) - .17, length(l) - .12) + .02 * sin(p.y * 20.), p.y + .2) * .8);
+}
+
+/* The town and its bushes stand in rings around the tree. */
+vec3 plot(vec3 p, out float id) {
+  float r = length(p.xz), ring = clamp(floor((r - .92) / .33), 0., 3.), n = 17. + 8. * ring, a = atan(p.z, p.x) * n / 6.28318 + ring * .37;
+  id = floor(a + .5);
+  p.xz *= rot(-(id - ring * .37) * 6.28318 / n);
+  id = mod(id, n) + ring * 40.;
+  float at = 1.08 + ring * .33;
+  p.x -= at + .05 * sin(id * 2.3);
+  p.y += .03 + .16 * smoothstep(.7, 2.4, at) + .05 * step(1.7, at);
+  return p;
+}
+bool bush(float id) { return h1(vec3(id, 4., 1.)) < .3 + .5 * step(119., id); }
+float tall(float id) { return .045 + .05 * h1(vec3(id, 2., 5.)); }
+float town(vec3 p) {
+  float id;
+  p = plot(p, id);
+  vec3 q = abs(p);
+  if (bush(id)) {
+    float s = .1 + .07 * h1(vec3(id, 6., 2.));
+    return (length(p * vec3(1., 1.25, .85) - vec3(0, s * .3, 0)) - s - .02 * sin(p.x * 45.) * sin(p.y * 45.) * sin(p.z * 45.)) * .75;
+  }
+  if (h1(vec3(id, 8., 8.)) < .22) return .06;
+  float h = tall(id), wall = max(max(q.x - .05, q.z - .045), q.y - h);
+  return min(wall, max(max((p.y - h - .055) * .6 + q.z * .8, h - p.y - .01), q.x - .062)) * .7;
+}
+
+/* Books, which fly out of the crown while it opens. */
+vec3 book(vec3 p, out float id) {
+  float turn = T * .1, a = atan(p.z, p.x) * 7. / 6.28318 + turn;
+  id = mod(floor(a + .5), 7.);
+  p.xz *= rot((turn - floor(a + .5)) * 6.28318 / 7.);
+  p.x -= .9 + O * 3.4;
+  p.y -= 1.0 + .16 * sin(id * 2.6 + T * .5) - O * .3;
+  p.xy *= rot(.5 * sin(T * .8 + id));
+  return p;
+}
+float books(vec3 p) {
+  float id;
+  p = book(p, id);
+  /* The covers beat like wings. */
+  p.z = abs(p.z);
+  p.yz *= rot(-.35 - .3 * sin(T * 3. + id * 2.));
+  vec3 q = abs(p - vec3(0, 0, .07)) - vec3(.09, .01, .066);
+  return (length(max(q, 0.)) + min(max(q.x, max(q.y, q.z)), 0.) - .006) * .7;
+}
+
+float map(vec3 p) {
+  p = stand(p);
+  float s = min(min(trunk(p), crown(p)), isle(p));
+  s = min(s, p.y < .3 ? town(p) : p.y - .2);
+  /* Far above or below the books, only their distance counts. */
+  float b = abs(p.y - .8) - .55;
+  return max(min(s, b > .1 ? b : books(p)), -p.y - .5) / 1.12;
+}
+
+/* Leaves, as dabs of a brush. */
+vec3 leaves(vec3 q, float light, float back) {
+  vec3 g = q * 19., i = floor(g), f = g - i;
+  float near = 9., v = 0.;
+  for (int x = -1; x < 2; x++) for (int y = -1; y < 2; y++) for (int z = -1; z < 2; z++) {
+    vec3 e = vec3(x, y, z), k = i + e, o = e + vec3(h1(k), h1(k + 31.), h1(k + 57.)) - f;
+    o.y *= 1.5;
+    float l = dot(o, o);
+    if (l < near) { near = l; v = h1(k + 9.); }
+  }
+  light = clamp(light + (v - .5) * .42, 0., 1.);
+  /* Deep blue below, fresh green on top. */
+  vec3 c = mix(mix(vec3(.04, .20, .25), vec3(.09, .38, .22), smoothstep(0., .4, light)), vec3(.50, .70, .22), smoothstep(.3, 1., light));
+  return mix(c, SUNC, clamp(back * (.2 + .6 * v), 0., .6));
+}
+
+vec3 skin(vec3 p, vec3 d, float t) {
+  vec3 n = nor(p), q = stand(p);
+  float tr = trunk(q), cr = crown(q), is = isle(q), bo = books(q), id;
+  float sun = max(dot(n, normalize(vec3(-.4, .8, -.45))), 0.), rim = pow(1. - max(dot(n, -d), 0.), 3.);
+  vec3 k = rock(p, d, n, h1(floor(q * 50.)));
+  vec3 h = plot(q, id);
+  float to = q.y < .3 ? town(q) : 9., first = min(min(tr, cr), min(is, min(bo, to)));
+  if (bo <= first) {
+    /* Lines on the pages, and dark covers below them. */
+    vec3 b = book(q, id);
+    float line = abs(fract(b.x * 26.) - .5) - .16;
+    return n.y > 0. ? mix(G, vec3(.35, .25, .12), .75 * smoothstep(.02, -.02, line) * step(abs(b.x), .085) + .1) * (.7 + .4 * sun) : mix(vec3(.4, .1, .06), k, .3);
+  }
+  if (cr <= first) return leaves(q, smoothstep(1., 3.2, q.y) * .35 + sun * (.1 + .65 * smoothstep(1.1, 2.6, q.y)), rim * smoothstep(1.8, 3.2, q.y));
+  if (tr <= first) {
+    float a = atan(q.z, q.x), y = q.y, shade = 1. - .65 * smoothstep(.6, 1.3, y);
+    float grain = no3(vec3(cos(a) * 9., y * 1.3, sin(a) * 9.));
+    vec3 bark = mix(vec3(.05, .10, .13), vec3(.38, .46, .44), grain * (.35 + .75 * sun)) * shade + mix(LOW, SUNC, .5) * rim * .4;
+    /* The floors of the library, with a row of arched windows on each, and its door. */
+    vec2 w = vec2(a * 15. / 6.28318, y * 5.6 - .1), c = floor(w + .5), f = w - c;
+    float lamp = h1(vec3(c, 7.));
+    float win = max(abs(f.x) - .17, max(-f.y - .28, length(vec2(f.x, max(f.y - .1, 0.))) - .17)) * .24;
+    if (c.y < 2. || c.y > 6. || lamp < .3) win = 9.;
+    return etch(bark, win, t, .8 + .3 * sin(T * (.4 + lamp) + lamp * 40.));
+  }
+  if (is <= first) {
+    float r = length(q.xz), v = no3(q * vec3(6., 1., 6.)), a = atan(q.z, q.x);
+    vec3 grass = mix(GRASSD, vec3(.62, .72, .30), .25 + .4 * sun + .45 * v) * (.45 + .55 * smoothstep(.6, 1.7, r));
+    /* Paths between the houses. */
+    grass = mix(grass, vec3(.80, .74, .54), .7 * smoothstep(.03, .012, abs(fract((r - .92) / .33 + .1 * sin(a * 6.)) - .02) * .33));
+    vec3 cliff = mix(vec3(.24, .17, .11), vec3(.72, .60, .42), .25 * sun + .8 * no3(vec3(q.x * 13., q.y * 3., q.z * 13.)));
+    return mix(cliff, grass, smoothstep(.4, .7, n.y));
+  }
+  float light = .55 + .55 * sun, up = tall(id);
+  if (bush(id)) return leaves(q, .15 + .6 * sun, 0.);
+  if (h.y > up - .003) return mix(vec3(.62, .36, .24), vec3(.80, .62, .42), h1(vec3(id, 1., 1.))) * light;
+  return etch(vec3(.93, .92, .84) * light, abs(h.x) > .045 ? max(abs(abs(h.z) - .02) - .009, abs(h.y - up * .45) - .015) : 9., t, .9);
+}
+"#
