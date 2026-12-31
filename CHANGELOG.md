@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Storing a commit no longer slows down as the index grows.** Every new
   commit ran deletes that scanned the full-text tables, which made a full
   index pass quadratic. New commits now skip them.
+- **Searches stay fast while the daemon indexes.** Indexing and reranking
+  each used every CPU core at once, which made reranked searches about four
+  times slower. They now take turns, so indexing pauses while a search
+  reranks.
 - **Reranking wastes less time on padding.** The default cross-encoder
   scores candidates in small batches of similar length instead of padding
   the whole pool to its longest hunk. Same scores, same order. The opt-in

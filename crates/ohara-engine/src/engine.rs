@@ -49,7 +49,10 @@ pub struct ExplainResult {
 }
 
 pub struct RetrievalEngine {
+    /// Embeds search queries.
     embedder: Arc<dyn EmbeddingProvider>,
+    /// `embedder` for index jobs; takes turns with `reranker`.
+    indexing_embedder: Arc<dyn EmbeddingProvider>,
     reranker: Arc<dyn RerankProvider>,
     /// One store per repository, shared by all of its worktrees.
     stores: RwLock<HashMap<RepoId, Arc<RepoStore>>>,
@@ -78,12 +81,15 @@ pub struct RetrievalEngine {
 impl RetrievalEngine {
     pub fn new(embedder: Arc<dyn EmbeddingProvider>, reranker: Arc<dyn RerankProvider>) -> Self {
         let model_id = embedder.model_id().to_string();
+        let (indexing_embedder, reranker) =
+            crate::model_turns::take_turns(embedder.clone(), reranker);
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         Self {
             embedder,
+            indexing_embedder,
             reranker,
             stores: RwLock::new(HashMap::new()),
             repos: RwLock::new(HashMap::new()),
@@ -183,12 +189,9 @@ impl RetrievalEngine {
         Ok(v)
     }
 
-    pub fn embedder(&self) -> Arc<dyn EmbeddingProvider> {
-        self.embedder.clone()
-    }
-
-    pub fn reranker(&self) -> Arc<dyn RerankProvider> {
-        self.reranker.clone()
+    /// The embedder index jobs must use; see [`crate::model_turns`].
+    pub(crate) fn indexing_embedder(&self) -> Arc<dyn EmbeddingProvider> {
+        self.indexing_embedder.clone()
     }
 
     /// Serve `ResponseMeta` from [`MetaCache`] when a fresh entry exists

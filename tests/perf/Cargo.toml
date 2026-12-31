@@ -28,6 +28,12 @@ name = "storage_query_scaling"
 path = "storage_query_scaling.rs"
 
 [[test]]
+# Reranked search latency while the engine indexes. `#[ignore]`'d:
+#   cargo test -p ohara-perf-tests --release -- --ignored search_during_indexing --nocapture
+name = "search_during_indexing"
+path = "search_during_indexing.rs"
+
+[[test]]
 name = "quest_db_baseline"
 path = "quest_db_baseline.rs"
 

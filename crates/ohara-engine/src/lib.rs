@@ -13,6 +13,7 @@ mod handle;
 mod index_service;
 pub mod ipc;
 pub mod lifecycle;
+mod model_turns;
 pub mod registry;
 mod runtime_metadata;
 pub mod server;
