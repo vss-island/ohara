@@ -5,7 +5,7 @@ pub mod meta;
 
 pub use ancestry::{AncestryCache, CachedVisibility};
 pub use blame::BlameCache;
-pub use embedding::EmbeddingCache;
+pub use embedding::{CachedQueryEmbedder, EmbeddingCache};
 pub use meta::MetaCache;
 
 use ohara_core::types::RepoId;

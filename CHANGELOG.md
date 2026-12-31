@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Storing a commit no longer slows down as the index grows.** Every new
   commit ran deletes that scanned the full-text tables, which made a full
   index pass quadratic. New commits now skip them.
+- **Repeated searches skip the embedding model.** The engine behind
+  `ohara serve` and the MCP server keeps the embeddings of the last 256
+  distinct queries, so asking the same thing again no longer waits for the
+  model, which background indexing also uses.
 - **Reranking wastes less time on padding.** The default cross-encoder
   scores candidates in small batches of similar length instead of padding
   the whole pool to its longest hunk. Same scores, same order. The opt-in

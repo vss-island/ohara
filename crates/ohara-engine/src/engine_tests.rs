@@ -98,38 +98,6 @@ async fn explain_change_returns_one_blame_range_for_single_commit_repo() {
     assert_eq!(out.hits.len(), 1, "expected exactly one blame hit");
 }
 
-#[tokio::test]
-async fn embed_query_uses_cache_on_repeat_call() {
-    use std::sync::Mutex;
-    struct Counting {
-        calls: Mutex<usize>,
-    }
-    #[async_trait::async_trait]
-    impl ohara_core::EmbeddingProvider for Counting {
-        fn dimension(&self) -> usize {
-            384
-        }
-        fn model_id(&self) -> &str {
-            "counting"
-        }
-        async fn embed_batch(&self, texts: &[String]) -> ohara_core::Result<Vec<Vec<f32>>> {
-            *self.calls.lock().expect("not poisoned") += 1;
-            Ok(texts.iter().map(|_| vec![0.0; 384]).collect())
-        }
-    }
-    let counting = std::sync::Arc::new(Counting {
-        calls: Mutex::new(0),
-    });
-    let engine = RetrievalEngine::new(counting.clone(), std::sync::Arc::new(DummyReranker));
-    let _ = engine.embed_query("hello").await.expect("first");
-    let _ = engine.embed_query("hello").await.expect("second");
-    assert_eq!(
-        *counting.calls.lock().expect("not poisoned"),
-        1,
-        "second call must hit cache"
-    );
-}
-
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn find_pattern_meta_cached_within_ttl() {
@@ -681,6 +649,41 @@ fn recording_engine_with_model(model: &'static str) -> (Arc<RecordingEmbedder>, 
     let rec = Arc::new(RecordingEmbedder::with_model(model));
     let engine = RetrievalEngine::new(rec.clone(), Arc::new(DummyReranker));
     (rec, engine)
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn repeated_find_pattern_embeds_the_query_once_even_after_reindexing() {
+    let _g = env_lock();
+    let ohara_home = tempfile::tempdir().unwrap();
+    std::env::set_var("OHARA_HOME", ohara_home.path());
+    let (main, slot1) = repo_with_worktree().await;
+    let (rec, engine) = recording_engine();
+    let query = frobnicate_query();
+    let embeds_of_query = || {
+        let texts = rec.texts.lock().unwrap();
+        texts.iter().filter(|t| **t == query.query).count()
+    };
+
+    let first = engine.find_pattern(main.path(), query.clone()).await;
+    let first = first.expect("first");
+    let second = engine.find_pattern(main.path(), query.clone()).await;
+    let second = second.expect("second");
+    assert!(!first.hits.is_empty(), "fixture must return hits");
+    assert_eq!(first.hits.len(), second.hits.len());
+    assert_eq!(embeds_of_query(), 1, "repeat must hit the cache");
+
+    let wt_repo = git2::Repository::open(&slot1).unwrap();
+    let new = commit_file(&wt_repo, "c.rs", "fn three() {}\n", "third");
+    let before = rec.calls();
+    let out = engine.ensure_indexed(&slot1, &sha_of(new)).await;
+    assert!(out.expect("ensure_indexed").indexed);
+    assert!(rec.calls() > before, "indexing still embeds");
+    engine
+        .find_pattern(&slot1, query.clone())
+        .await
+        .expect("after reindex");
+    assert_eq!(embeds_of_query(), 1, "a query embedding is not repo state");
 }
 
 fn sha_of(oid: git2::Oid) -> ohara_core::CommitSha {

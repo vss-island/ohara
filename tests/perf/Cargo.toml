@@ -28,6 +28,12 @@ name = "storage_query_scaling"
 path = "storage_query_scaling.rs"
 
 [[test]]
+# Latency of repeated searches, idle and during indexing. `#[ignore]`'d:
+#   cargo test -p ohara-perf-tests --release -- --ignored query_embedding_cache --nocapture
+name = "query_embedding_cache_bench"
+path = "query_embedding_cache_bench.rs"
+
+[[test]]
 name = "quest_db_baseline"
 path = "quest_db_baseline.rs"
 

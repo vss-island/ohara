@@ -115,7 +115,7 @@ impl RetrievalEngine {
         );
         let storage: Arc<dyn ohara_core::Storage> = sqlite.clone();
         let tips: Arc<dyn ohara_core::TipStore> = sqlite;
-        let retriever = ohara_core::Retriever::new(storage.clone(), self.embedder.clone())
+        let retriever = ohara_core::Retriever::new(storage.clone(), self.query_embedder.clone())
             .with_reranker(self.reranker.clone());
         let store = Arc::new(RepoStore {
             repo_id: identity.repo_id.clone(),
@@ -159,8 +159,8 @@ impl RetrievalEngine {
 
     /// Drop the caches an index or prune job makes stale for `repo_id`:
     /// the whole [`crate::cache::RepoCaches`] group (meta entries of every
-    /// worktree plus blame entries). The query `EmbeddingCache` and the `AncestryCache` are
-    /// not repo state, so they stay.
+    /// worktree plus blame entries). The query embedding cache and the
+    /// `AncestryCache` are not repo state, so they stay.
     pub(crate) fn refresh_repo_caches(&self, repo_id: &RepoId) {
         // Keep RepoStore/RepoHandles: same DB file, and dropping them races open_repo into a second pool.
         self.repo_caches.invalidate_repo(repo_id);

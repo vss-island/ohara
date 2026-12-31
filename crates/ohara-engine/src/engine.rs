@@ -2,7 +2,7 @@
 //! and per-repo handles.
 
 use crate::cache::AncestryCache;
-use crate::cache::EmbeddingCache;
+use crate::cache::CachedQueryEmbedder;
 use crate::cache::RepoCaches;
 use crate::error::EngineError;
 use crate::handle::{RepoHandle, RepoStore};
@@ -48,6 +48,9 @@ pub struct ExplainResult {
     pub meta: ohara_core::explain::ExplainMeta,
 }
 
+/// How many recent search queries keep their embedding.
+const QUERY_EMBEDDING_CAPACITY: usize = 256;
+
 pub struct RetrievalEngine {
     embedder: Arc<dyn EmbeddingProvider>,
     reranker: Arc<dyn RerankProvider>,
@@ -58,8 +61,9 @@ pub struct RetrievalEngine {
     /// Bumped by `invalidate_repo` under the `stores` write lock, so an
     /// open that raced it does not cache a store it already evicted.
     store_generation: AtomicU64,
-    /// Repo-independent: keyed by `(model_id, query text)`.
-    embed_cache: EmbeddingCache,
+    /// `embedder` behind an LRU of query embeddings. Search only; indexing
+    /// uses `embedder`. Repo-independent: keyed by `(model_id, query text)`.
+    query_embedder: Arc<dyn EmbeddingProvider>,
     /// Per-repo caches (meta + blame), invalidated as one group.
     repo_caches: RepoCaches,
     /// One ancestry cache for every repo (keys hold full SHAs).
@@ -77,7 +81,10 @@ pub struct RetrievalEngine {
 
 impl RetrievalEngine {
     pub fn new(embedder: Arc<dyn EmbeddingProvider>, reranker: Arc<dyn RerankProvider>) -> Self {
-        let model_id = embedder.model_id().to_string();
+        let query_embedder = Arc::new(CachedQueryEmbedder::new(
+            embedder.clone(),
+            QUERY_EMBEDDING_CAPACITY,
+        ));
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -88,7 +95,7 @@ impl RetrievalEngine {
             stores: RwLock::new(HashMap::new()),
             repos: RwLock::new(HashMap::new()),
             store_generation: AtomicU64::new(0),
-            embed_cache: EmbeddingCache::new(model_id, 256),
+            query_embedder,
             repo_caches: RepoCaches::new(),
             ancestry: Arc::new(AncestryCache::default()),
             ancestry_filtered_count: AtomicU64::new(0),
@@ -159,28 +166,6 @@ impl RetrievalEngine {
     #[cfg(test)]
     pub fn blame_cache_hits(&self) -> u64 {
         self.repo_caches.blame.hits()
-    }
-
-    /// Embed `text`, returning a cached `Arc<Vec<f32>>` on repeat calls.
-    ///
-    /// On a cache miss the embedder is called once and the result is stored
-    /// before returning.  Subsequent calls with the same text string bypass
-    /// the embedder entirely.
-    pub async fn embed_query(&self, text: &str) -> crate::Result<Arc<Vec<f32>>> {
-        if let Some(hit) = self.embed_cache.get(text) {
-            return Ok(hit);
-        }
-        let mut out = self
-            .embedder
-            .embed_batch(&[text.to_string()])
-            .await
-            .map_err(EngineError::from)?;
-        let v = Arc::new(
-            out.pop()
-                .ok_or_else(|| EngineError::Embed("embed_batch returned no vectors".into()))?,
-        );
-        self.embed_cache.put(text, v.clone());
-        Ok(v)
     }
 
     pub fn embedder(&self) -> Arc<dyn EmbeddingProvider> {

@@ -1,4 +1,6 @@
+use async_trait::async_trait;
 use lru::LruCache;
+use ohara_core::{EmbeddingProvider, OhraError};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -62,10 +64,127 @@ impl EmbeddingCache {
     }
 }
 
+/// Decorator over an [`EmbeddingProvider`] for search queries: answers from
+/// an [`EmbeddingCache`] and asks `inner` once, for the misses only.
+///
+/// For queries only. Indexing embeds every text once, so routing it through
+/// here would only evict the queries worth keeping.
+pub struct CachedQueryEmbedder {
+    inner: Arc<dyn EmbeddingProvider>,
+    cache: EmbeddingCache,
+}
+
+impl CachedQueryEmbedder {
+    /// Wrap `inner` with a cache of at most `capacity` query embeddings.
+    pub fn new(inner: Arc<dyn EmbeddingProvider>, capacity: usize) -> Self {
+        let cache = EmbeddingCache::new(inner.model_id(), capacity);
+        Self { inner, cache }
+    }
+}
+
+#[async_trait]
+impl EmbeddingProvider for CachedQueryEmbedder {
+    fn dimension(&self) -> usize {
+        self.inner.dimension()
+    }
+
+    fn model_id(&self) -> &str {
+        self.inner.model_id()
+    }
+
+    async fn embed_batch(&self, texts: &[String]) -> ohara_core::Result<Vec<Vec<f32>>> {
+        let mut found: Vec<Option<Arc<Vec<f32>>>> =
+            texts.iter().map(|text| self.cache.get(text)).collect();
+        let missing: Vec<usize> = (0..found.len()).filter(|i| found[*i].is_none()).collect();
+        if !missing.is_empty() {
+            let misses: Vec<String> = missing.iter().map(|i| texts[*i].clone()).collect();
+            let vectors = self.inner.embed_batch(&misses).await?;
+            if vectors.len() != misses.len() {
+                return Err(OhraError::Embedding(format!(
+                    "embedder returned {} vectors for {} texts",
+                    vectors.len(),
+                    misses.len()
+                )));
+            }
+            for (i, vector) in missing.into_iter().zip(vectors) {
+                let vector = Arc::new(vector);
+                self.cache.put(&texts[i], vector.clone());
+                found[i] = Some(vector);
+            }
+        }
+        Ok(found
+            .into_iter()
+            .flatten()
+            .map(Arc::unwrap_or_clone)
+            .collect())
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// Embeds a text as its length and records every batch; returns no
+    /// vectors at all when `broken`.
+    #[derive(Default)]
+    struct LengthEmbedder {
+        batches: Mutex<Vec<Vec<String>>>,
+        broken: bool,
+    }
+
+    #[async_trait]
+    impl EmbeddingProvider for LengthEmbedder {
+        fn dimension(&self) -> usize {
+            1
+        }
+        fn model_id(&self) -> &str {
+            "length"
+        }
+        async fn embed_batch(&self, texts: &[String]) -> ohara_core::Result<Vec<Vec<f32>>> {
+            self.batches.lock().unwrap().push(texts.to_vec());
+            if self.broken {
+                return Ok(vec![]);
+            }
+            Ok(texts.iter().map(|t| vec![t.len() as f32]).collect())
+        }
+    }
+
+    fn texts(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn cached_embedder_asks_inner_for_misses_only_and_keeps_order() {
+        let inner = Arc::new(LengthEmbedder::default());
+        let cached = CachedQueryEmbedder::new(inner.clone(), 10);
+        cached.embed_batch(&texts(&["bb"])).await.unwrap();
+        let out = cached
+            .embed_batch(&texts(&["a", "bb", "ccc"]))
+            .await
+            .unwrap();
+        assert_eq!(out, vec![vec![1.0], vec![2.0], vec![3.0]]);
+        let again = cached.embed_batch(&texts(&["ccc", "a"])).await.unwrap();
+        assert_eq!(again, vec![vec![3.0], vec![1.0]]);
+        assert_eq!(
+            *inner.batches.lock().unwrap(),
+            vec![texts(&["bb"]), texts(&["a", "ccc"])],
+            "hits must not reach the inner embedder"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_embedder_rejects_a_short_answer_and_does_not_cache_it() {
+        let inner = Arc::new(LengthEmbedder {
+            broken: true,
+            ..Default::default()
+        });
+        let cached = CachedQueryEmbedder::new(inner.clone(), 10);
+        for _ in 0..2 {
+            assert!(cached.embed_batch(&texts(&["a"])).await.is_err());
+        }
+        assert_eq!(inner.batches.lock().unwrap().len(), 2, "failure not cached");
+    }
 
     #[test]
     fn put_then_get_returns_arc_eq() {
