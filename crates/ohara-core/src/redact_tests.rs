@@ -36,6 +36,30 @@ fn removes_known_token_formats() {
 }
 
 #[test]
+fn removes_jwts_and_bearer_tokens() {
+    let jwt = fake(&[
+        "ey",
+        "JhbGciOiJIUzI1NiJ9.",
+        "ey",
+        "JzdWIiOiIxMjM0In0.",
+        "c2lnbmF0dXJl",
+    ]);
+    assert_removed(&format!("+let session = \"{jwt}\";\n"), &jwt);
+    let opaque = fake(&["zqLm4", "9fK2", "xT7vQ", "b81Wd", "03NcR"]);
+    assert_removed(
+        &format!("+curl -H \"Authorization: Bearer {opaque}\" https://x.test\n"),
+        &opaque,
+    );
+    for line in [
+        "+// send it as Bearer authentication_credentials_here\n",
+        "+format!(\"Bearer {token}\")\n",
+        "+`Bearer ${session.accessToken}`\n",
+    ] {
+        assert_eq!(redact(line), line);
+    }
+}
+
+#[test]
 fn removes_url_passwords_and_keeps_the_rest() {
     let out = redact("+db = postgres://admin:hunter2@db.local:5432/app\n");
     assert_eq!(out, "+db = postgres://admin:[REDACTED]@db.local:5432/app\n");

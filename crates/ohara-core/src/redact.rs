@@ -37,6 +37,7 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
         | \bsk-(?:proj|ant|svcacct|admin)-[A-Za-z0-9_-]{20,}
         | \bsk-[A-Za-z0-9]{32,}
         | \bnpm_[A-Za-z0-9]{36}
+        | \beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+
         )",
     )
 });
@@ -44,6 +45,10 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
 /// The password in `scheme://user:password@host`.
 static URL_PASSWORD: LazyLock<Regex> =
     LazyLock::new(|| pattern(r#"[A-Za-z0-9+.-]://[^/\s:@"'`<>?#]*:(?P<v>[^/\s"'`<>?#]+)@"#));
+
+/// The credential in an `Authorization: Bearer ...` header.
+static BEARER: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"\b[Bb]earer[ \t]+(?P<v>[A-Za-z0-9._~+/=-]{16,})"));
 
 /// `secret_name = "literal"` in code, JSON, YAML and friends.
 static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
@@ -82,14 +87,13 @@ pub fn redact(text: &str) -> Cow<'_, str> {
     let mut out = redact_key_blocks(text);
     out = replace(out, &TOKENS, |_, _| true);
     out = replace(out, &URL_PASSWORD, |_, value| !is_placeholder(value));
+    out = replace(out, &BEARER, |_, value| has_letter_and_digit(value));
     out = replace(out, &QUOTED, |captures, value| {
         is_quoted_secret(&captures["k"], value)
     });
     out = redact_environment(out);
     replace(out, &CONFIG_LINE, |_, value| {
-        is_literal(value)
-            && value.bytes().any(|b| b.is_ascii_digit())
-            && value.bytes().any(|b| b.is_ascii_alphabetic())
+        is_literal(value) && has_letter_and_digit(value)
     })
 }
 
@@ -138,6 +142,10 @@ fn replace<'a>(
     }
     out.push_str(&text[copied..]);
     Cow::Owned(out)
+}
+
+fn has_letter_and_digit(value: &str) -> bool {
+    value.bytes().any(|b| b.is_ascii_digit()) && value.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
 /// A template slot or mask rather than a value.
