@@ -18,7 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ignored by default, and known secret formats are replaced with
   `[REDACTED]` before indexing and in every response. Ignore rules now also
   apply at query time and to HEAD symbols. An existing index file **still
-  holds the old text on disk** until you run `ohara index --rebuild --yes`.
+  holds the old text on disk** until you stop every running ohara process and
+  run `ohara index --rebuild --yes`. Earlier versions also gave each linked
+  worktree its own index under `OHARA_HOME`; those are no longer used and a
+  rebuild does not remove them, so delete them too.
   Redaction is best effort: **rotate any key that was ever committed.**
 - **Other local users can no longer read your index.** With the usual umask,
   ohara's directories were created `0755` and its databases `0644`. They are
