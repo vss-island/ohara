@@ -62,7 +62,7 @@ pub const BUILT_IN_DEFAULTS: &[&str] = &[
     ".pgpass",
     ".htpasswd",
     ".git-credentials",
-    ".aws/credentials",
+    "**/.aws/credentials",
 ];
 
 /// Matcher contract used by the indexer, queries and `ohara plan`.
@@ -302,6 +302,7 @@ mod tests {
             "id_ed25519",
             ".netrc",
             ".pgpass",
+            "home/.aws/credentials",
             "/.env",
         ] {
             assert!(f.is_ignored(path), "{path}");
