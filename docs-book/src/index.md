@@ -53,11 +53,11 @@ complementary questions about the *history* of the code:
 
 ## Status
 
-Workspace version: **v0.14.3** (latest tagged docs highlights below;
+Workspace version: **v0.15.0** (latest tagged docs highlights below;
 full history in the [Changelog](./changelog.md) and plans on the
 [Roadmap](./roadmap.md)).
 
-- **Unreleased / main** — shared worktree store (`indexed_tip` V7,
+- **v0.15.0** — shared worktree store (`indexed_tip` V7,
   `head_symbol_snapshot` V8, `hunk_vector_i8` V10,
   `hunk_vector_pending` V11), daemon incremental indexing,
   `ohara prune`, and `ohara-harness` task supervision.

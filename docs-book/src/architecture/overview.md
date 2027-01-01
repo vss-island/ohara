@@ -1,6 +1,6 @@
 # Workspace overview
 
-ohara is a Cargo workspace (v0.14.3, Rust edition 2021, MSRV 1.92) of
+ohara is a Cargo workspace (v0.15.0, Rust edition 2021, MSRV 1.92) of
 **nine library and binary crates** plus an out-of-band `tests/perf`
 harness. Crate boundaries keep concrete I/O in dedicated adapters
 (`ohara-storage`, `ohara-embed`, `ohara-git`, `ohara-parse`) behind
