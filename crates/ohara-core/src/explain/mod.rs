@@ -10,7 +10,7 @@
 //! `git2::Repository::blame_file`, with the real implementation living in
 //! `ohara-git::Blamer`.
 
-pub mod hydrator;
+mod hydrator;
 
 use crate::ignore::{IgnoreFilter, LayeredIgnore};
 use crate::perf_trace::timed_phase;
@@ -27,6 +27,18 @@ pub struct BlameRange {
     pub commit_sha: String,
     /// 1-based line numbers within the queried range; sorted ascending.
     pub lines: Vec<u32>,
+    /// The commit is where a shallow clone's history stops, so the lines
+    /// may be older than it.
+    #[serde(default)]
+    pub shallow_boundary: bool,
+}
+
+/// What blame found for a range of working-tree lines.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Blame {
+    pub ranges: Vec<BlameRange>,
+    /// Queried lines that are not committed, sorted ascending.
+    pub uncommitted_lines: Vec<u32>,
 }
 
 /// Abstraction over `git2::Repository::blame_file`. Implemented by
@@ -34,16 +46,11 @@ pub struct BlameRange {
 /// pattern — keeps `ohara-core` git-free.
 #[async_trait]
 pub trait BlameSource: Send + Sync {
-    /// Blame a contiguous, 1-based, inclusive line range. The
-    /// implementation may clamp `line_end` to the file's actual length.
-    /// Returns one entry per distinct commit-of-origin; lines are the
-    /// in-range subset that commit owns.
-    async fn blame_range(
-        &self,
-        file: &str,
-        line_start: u32,
-        line_end: u32,
-    ) -> Result<Vec<BlameRange>>;
+    /// Blame a contiguous, 1-based, inclusive range of working-tree
+    /// lines. The implementation may clamp `line_end` to the file's actual
+    /// length. Returns one entry per distinct commit-of-origin; lines are
+    /// the in-range subset that commit owns.
+    async fn blame_range(&self, file: &str, line_start: u32, line_end: u32) -> Result<Blame>;
 }
 
 /// Direct git metadata lookup for commits that blame resolves but the
@@ -97,8 +104,9 @@ pub struct ExplainHit {
     pub file_path: String,
     pub diff_excerpt: String,
     pub diff_truncated: bool,
-    /// Always `Provenance::Exact` — git blame is git-truth, not
-    /// inferred. Serializes to `"EXACT"`.
+    /// `Provenance::Exact` (`"EXACT"`) — git blame is git-truth — except
+    /// at a shallow clone's boundary, which is `Provenance::Inferred`
+    /// because the lines may be older than the commit.
     pub provenance: Provenance,
 }
 
@@ -131,10 +139,16 @@ pub struct ExplainMeta {
     /// Number of distinct commits in the post-skip result set (matches
     /// `hits.len()` once the orchestrator caps to `k`).
     pub commits_unique: usize,
-    /// Fraction of queried lines that resolved to an indexed commit.
-    /// 1.0 means every line was attributed; less than 1.0 means at
-    /// least one line landed on a SHA the local index doesn't know.
+    /// Number of distinct commits blame found, including those cut by `k`.
+    #[serde(default)]
+    pub commits_total: usize,
+    /// Fraction of queried lines that resolved to a commit. Uncommitted
+    /// lines and commits neither the index nor git knows lower it.
     pub blame_coverage: f32,
+    /// Queried lines that are not committed, as inclusive
+    /// `(first, last)` working-tree ranges. No hit covers them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncommitted_lines: Vec<(u32, u32)>,
     /// Free-form note when the result set is constrained (e.g.
     /// "file was renamed; pre-rename history not reached", or
     /// "file does not exist in HEAD").
@@ -160,11 +174,6 @@ pub struct ExplainMeta {
 /// 2. Delegate all storage hydration to `hydrator::hydrate_blame_results`.
 /// 3. Sort hits newest-first by `commit_date`, cap to `query.k`.
 /// 4. Assemble and return `(Vec<ExplainHit>, ExplainMeta)`.
-///
-/// The BlameCache wiring (skipping step 1 on a cache hit) lives in
-/// `ohara_engine::engine::explain_change` — the core orchestrator
-/// always runs the blamer; it is the engine's responsibility to short-
-/// circuit when cached ranges are available.
 pub async fn explain_change(
     storage: &dyn StorageExplain,
     blamer: &dyn BlameSource,
@@ -197,7 +206,7 @@ pub async fn explain_change_with_fallback(
         "hydrate_explain",
         hydrator::hydrate_blame_results(hydrator::HydrateInputs {
             storage,
-            blame_ranges: raw_blame,
+            blame: raw_blame,
             query,
             repo_id,
             git_fallback,
@@ -213,12 +222,24 @@ pub async fn explain_change_with_fallback(
     });
     let k = query.k.clamp(1, K_MAX) as usize;
     hits.truncate(k);
+    let mut limitation = hydrated.limitation;
+    if hydrated.commits_total > k {
+        let note = format!(
+            "showing the newest {} of {} commits; older ones, which may include \
+             where lines originated, are omitted (raise k, max {K_MAX}, or narrow the range)",
+            hits.len(),
+            hydrated.commits_total,
+        );
+        limitation = Some(limitation.map_or_else(|| note.clone(), |l| format!("{l}; {note}")));
+    }
 
     let meta = ExplainMeta {
         lines_queried: hydrated.clamped_range,
         commits_unique: hits.len(),
+        commits_total: hydrated.commits_total,
         blame_coverage: hydrated.coverage,
-        limitation: hydrated.limitation,
+        uncommitted_lines: hydrated.uncommitted_lines,
+        limitation,
         related_commits: hydrated.related_commits,
         enrichment_limitation: hydrated.enrichment_limitation,
     };

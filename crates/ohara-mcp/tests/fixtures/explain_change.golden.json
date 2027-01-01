@@ -2,6 +2,7 @@
   "_meta": {
     "explain": {
       "blame_coverage": 1.0,
+      "commits_total": 1,
       "commits_unique": 1,
       "limitation": "<normalised>",
       "lines_queried": [

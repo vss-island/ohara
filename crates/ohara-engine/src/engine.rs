@@ -37,7 +37,7 @@ pub struct FindPatternResult {
 /// Result returned by [`RetrievalEngine::explain_change`].
 ///
 /// Structural copy of the MCP `explain_change` envelope: `hits` are the
-/// blame-derived commits (newest-first, `provenance = EXACT`), and `meta`
+/// blame-derived commits (newest-first), and `meta`
 /// carries coverage / limitation diagnostics.  The JSON shape is
 /// byte-identical to `(Vec<ExplainHit>, ExplainMeta)` returned by
 /// `ohara_core::explain::explain_change`, so Phase G parity tests pass
@@ -63,7 +63,7 @@ pub struct RetrievalEngine {
     store_generation: AtomicU64,
     /// Repo-independent: keyed by `(model_id, query text)`.
     embed_cache: EmbeddingCache,
-    /// Per-repo caches (meta + blame), invalidated as one group.
+    /// Per-repo caches invalidated as one group.
     repo_caches: RepoCaches,
     /// One ancestry cache for every repo (keys hold full SHAs).
     ancestry: Arc<AncestryCache>,
@@ -155,16 +155,6 @@ impl RetrievalEngine {
     #[cfg(test)]
     pub fn meta_hits(&self) -> u64 {
         self.repo_caches.meta.hits()
-    }
-
-    /// Returns the number of times `explain_change` served blame ranges
-    /// from the in-memory [`BlameCache`] (i.e., skipped `Blamer::blame_range`).
-    ///
-    /// Exposed only under `#[cfg(test)]` so unit tests can assert caching
-    /// behaviour without touching internal fields.
-    #[cfg(test)]
-    pub fn blame_cache_hits(&self) -> u64 {
-        self.repo_caches.blame.hits()
     }
 
     /// Embed `text`, returning a cached `Arc<Vec<f32>>` on repeat calls.
@@ -319,10 +309,8 @@ impl RetrievalEngine {
 
     /// Blame-based explain for a file + line range in a repo's git history.
     ///
-    /// Opens (or reuses) the per-repo handle. On a BlameCache hit (same
-    /// HEAD commit and blob OID for the file), skips `Blamer::blame_range` and feeds
-    /// the cached `Vec<BlameRange>` directly to the hydrator. On a miss,
-    /// calls the blamer, caches the result, then hydrates.
+    /// Opens (or reuses) the per-repo handle and runs the core orchestrator
+    /// with that worktree's blamer, which caches what is safe to cache.
     ///
     /// Returns [`ExplainResult`] whose JSON shape matches the existing MCP
     /// `explain_change` envelope, so parity tests pass unchanged.
@@ -333,64 +321,17 @@ impl RetrievalEngine {
     ) -> crate::Result<ExplainResult> {
         let handle = self.open_repo(repo_path).await?;
         let ignore = open::load_ignore(&handle.repo_path)?;
-        let content_hash_opt = head_blame_key(&handle.repo_path, &query.file);
-
-        // Cache hit path — skip Blamer entirely.
-        if let Some(ref hash) = content_hash_opt {
-            if let Some(cached) = self.repo_caches.blame.get(
-                &handle.repo_id,
-                &handle.worktree,
-                &query.file,
-                hash.as_str(),
-            ) {
-                tracing::debug!(file = %query.file, "explain_change: BlameCache hit");
-                let hydrated = ohara_core::explain::hydrator::hydrate_blame_results(
-                    ohara_core::explain::hydrator::HydrateInputs {
-                        storage: &*handle.store.storage,
-                        blame_ranges: (*cached).clone(),
-                        query: &query,
-                        repo_id: &handle.repo_id,
-                        git_fallback: Some(handle.blamer.as_ref()),
-                        ignore: &ignore,
-                    },
-                )
-                .await
-                .map_err(EngineError::from)?;
-                return Ok(assemble_explain_result(hydrated, &query));
-            }
-        }
-
-        // Cache miss: blame → cache → hydrate.
-        use ohara_core::explain::BlameSource;
-        let raw_ranges = handle
-            .blamer
-            .blame_range(&query.file, query.line_start, query.line_end)
-            .await
-            .map_err(EngineError::from)?;
-
-        if let Some(hash) = content_hash_opt {
-            self.repo_caches.blame.put(
-                handle.repo_id.clone(),
-                handle.worktree.clone(),
-                query.file.clone(),
-                hash.as_str().to_string(),
-                Arc::new(raw_ranges.clone()),
-            );
-        }
-
-        let hydrated = ohara_core::explain::hydrator::hydrate_blame_results(
-            ohara_core::explain::hydrator::HydrateInputs {
-                storage: &*handle.store.storage,
-                blame_ranges: raw_ranges,
-                query: &query,
-                repo_id: &handle.repo_id,
-                git_fallback: Some(handle.blamer.as_ref()),
-                ignore: &ignore,
-            },
+        let (hits, meta) = ohara_core::explain::explain_change_with_fallback(
+            &*handle.store.storage,
+            handle.blamer.as_ref(),
+            Some(handle.blamer.as_ref()),
+            &ignore,
+            &handle.repo_id,
+            &query,
         )
         .await
         .map_err(EngineError::from)?;
-        Ok(assemble_explain_result(hydrated, &query))
+        Ok(ExplainResult { hits, meta })
     }
 }
 
@@ -438,60 +379,6 @@ pub(crate) async fn compose_response_meta(handle: &RepoHandle) -> crate::Result<
         hint,
         compatibility: Some(compatibility),
     })
-}
-
-/// The blame cache key for `file` at HEAD in `repo_path`: the HEAD commit
-/// plus the file's blob OID. The blob alone is not enough: after a reset,
-/// rebase or branch switch the same content can be last touched by other
-/// commits.
-///
-/// Returns `None` when the file is absent from HEAD (deleted file,
-/// wrong path) or when the git2 repository can't be opened. Callers
-/// fall through to a direct blame without caching in that case.
-fn head_blame_key(repo_path: &std::path::Path, file: &str) -> Option<String> {
-    let repo = git2::Repository::open(repo_path).ok()?;
-    let commit = repo.head().ok()?.peel_to_commit().ok()?;
-    let entry = commit
-        .tree()
-        .ok()?
-        .get_path(std::path::Path::new(file))
-        .ok()?;
-    let blob = ohara_core::types::ContentHash::from_blob_oid(entry.id());
-    Some(format!("{}:{}", commit.id(), blob.as_str()))
-}
-
-/// Assemble `ExplainResult` from a `HydratedBlame` + the original query.
-///
-/// Applies sort-newest-first + truncate-to-k. Used by both the cache-hit
-/// and cache-miss paths so the logic lives in one place.
-/// K_MAX mirrors `ohara_core::explain::K_MAX` (20); duplicated here as a
-/// private constant rather than re-exporting to keep the dependency surface
-/// narrow (plan-21 risks: "K_MAX constant duplication").
-fn assemble_explain_result(
-    mut hydrated: ohara_core::explain::hydrator::HydratedBlame,
-    query: &ohara_core::explain::ExplainQuery,
-) -> ExplainResult {
-    const K_MAX: u8 = 20;
-    hydrated
-        .hits
-        .sort_by(|a, b| match b.commit_date.cmp(&a.commit_date) {
-            std::cmp::Ordering::Equal => a.commit_sha.cmp(&b.commit_sha),
-            other => other,
-        });
-    let k = query.k.clamp(1, K_MAX) as usize;
-    hydrated.hits.truncate(k);
-    let commits_unique = hydrated.hits.len();
-    ExplainResult {
-        hits: hydrated.hits,
-        meta: ohara_core::explain::ExplainMeta {
-            lines_queried: hydrated.clamped_range,
-            commits_unique,
-            blame_coverage: hydrated.coverage,
-            limitation: hydrated.limitation,
-            related_commits: hydrated.related_commits,
-            enrichment_limitation: hydrated.enrichment_limitation,
-        },
-    }
 }
 
 #[cfg(test)]

@@ -6,6 +6,13 @@ use crate::types::{ChangeKind, CommitMeta, Hunk};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+fn committed(ranges: Vec<BlameRange>) -> Blame {
+    Blame {
+        ranges,
+        uncommitted_lines: Vec::new(),
+    }
+}
+
 /// Doc-test-style sanity check that the trait surface compiles
 /// against a hand-rolled fake. The orchestrator's behavioural tests
 /// live in the surrounding `tests` module.
@@ -13,16 +20,12 @@ struct FakeBlamer;
 
 #[async_trait]
 impl BlameSource for FakeBlamer {
-    async fn blame_range(
-        &self,
-        _file: &str,
-        _line_start: u32,
-        _line_end: u32,
-    ) -> Result<Vec<BlameRange>> {
-        Ok(vec![BlameRange {
+    async fn blame_range(&self, _file: &str, _line_start: u32, _line_end: u32) -> Result<Blame> {
+        Ok(committed(vec![BlameRange {
             commit_sha: "abc".into(),
             lines: vec![1, 2, 3],
-        }])
+            shallow_boundary: false,
+        }]))
     }
 }
 
@@ -30,9 +33,9 @@ impl BlameSource for FakeBlamer {
 async fn blame_source_trait_object_round_trips_a_fake() {
     let b: &dyn BlameSource = &FakeBlamer;
     let out = b.blame_range("any.rs", 1, 3).await.unwrap();
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].commit_sha, "abc");
-    assert_eq!(out[0].lines, vec![1, 2, 3]);
+    assert_eq!(out.ranges.len(), 1);
+    assert_eq!(out.ranges[0].commit_sha, "abc");
+    assert_eq!(out.ranges[0].lines, vec![1, 2, 3]);
 }
 
 // ----- Orchestrator fakes (Task 7) -------------------------------------
@@ -115,7 +118,7 @@ impl crate::storage::StorageExplain for FakeStorageOrch {
     }
 }
 
-/// Scripted blame source. Returns the supplied `Vec<BlameRange>`
+/// Scripted blame source. Returns the supplied ranges, all committed,
 /// regardless of the queried lines, but echoes the queried bounds
 /// back to the caller via `last_args` so tests can assert the
 /// orchestrator clamped its inputs first.
@@ -126,14 +129,9 @@ struct ScriptedBlamer {
 
 #[async_trait]
 impl BlameSource for ScriptedBlamer {
-    async fn blame_range(
-        &self,
-        file: &str,
-        line_start: u32,
-        line_end: u32,
-    ) -> Result<Vec<BlameRange>> {
+    async fn blame_range(&self, file: &str, line_start: u32, line_end: u32) -> Result<Blame> {
         *self.last_args.lock().unwrap() = Some((file.to_string(), line_start, line_end));
-        Ok(self.out.clone())
+        Ok(committed(self.out.clone()))
     }
 }
 
@@ -163,10 +161,12 @@ async fn explain_returns_unique_commits_in_recency_order() {
             BlameRange {
                 commit_sha: "old".into(),
                 lines: vec![1, 2],
+                shallow_boundary: false,
             },
             BlameRange {
                 commit_sha: "new".into(),
                 lines: vec![3, 4],
+                shallow_boundary: false,
             },
         ],
         last_args: Mutex::new(None),
@@ -205,6 +205,7 @@ async fn explain_clamps_line_range_to_file_bounds() {
         out: vec![BlameRange {
             commit_sha: "only".into(),
             lines: (1..=10).collect(),
+            shallow_boundary: false,
         }],
         last_args: Mutex::new(None),
     };
@@ -239,10 +240,12 @@ async fn explain_skips_unindexed_commits_and_notes_in_meta() {
             BlameRange {
                 commit_sha: "indexed".into(),
                 lines: vec![1, 2],
+                shallow_boundary: false,
             },
             BlameRange {
                 commit_sha: "missing".into(),
                 lines: vec![3, 4],
+                shallow_boundary: false,
             },
         ],
         last_args: Mutex::new(None),
@@ -275,10 +278,12 @@ async fn explain_blame_coverage_lt_one_when_some_lines_unattributed() {
             BlameRange {
                 commit_sha: "kept".into(),
                 lines: vec![1, 2],
+                shallow_boundary: false,
             },
             BlameRange {
                 commit_sha: "dropped".into(),
                 lines: vec![3, 4],
+                shallow_boundary: false,
             },
         ],
         last_args: Mutex::new(None),
@@ -315,6 +320,7 @@ async fn explain_returns_provenance_exact() {
         out: vec![BlameRange {
             commit_sha: "only".into(),
             lines: vec![1],
+            shallow_boundary: false,
         }],
         last_args: Mutex::new(None),
     };
@@ -388,6 +394,7 @@ async fn explain_change_attaches_related_commits_when_include_related_is_true() 
         out: vec![BlameRange {
             commit_sha: anchor_sha.into(),
             lines: vec![1],
+            shallow_boundary: false,
         }],
         last_args: Mutex::new(None),
     };
@@ -455,6 +462,7 @@ async fn explain_change_omits_related_commits_when_include_related_false() {
         out: vec![BlameRange {
             commit_sha: "anchor".into(),
             lines: vec![1],
+            shallow_boundary: false,
         }],
         last_args: Mutex::new(None),
     };
@@ -482,6 +490,7 @@ fn explain_change_emits_blame_and_hydrate_phases() {
         out: vec![BlameRange {
             commit_sha: "abc".into(),
             lines: vec![1, 2, 3],
+            shallow_boundary: false,
         }],
         last_args: Mutex::new(None),
     };
@@ -595,6 +604,7 @@ async fn explain_handles_single_line_range() {
         out: vec![BlameRange {
             commit_sha: "only".into(),
             lines: vec![5],
+            shallow_boundary: false,
         }],
         last_args: Mutex::new(None),
     };
@@ -649,10 +659,12 @@ fn fallback_ranges(indexed: &str, unindexed: &str) -> Vec<BlameRange> {
         BlameRange {
             commit_sha: indexed.into(),
             lines: vec![1, 2],
+            shallow_boundary: false,
         },
         BlameRange {
             commit_sha: unindexed.into(),
             lines: vec![3],
+            shallow_boundary: false,
         },
     ]
 }
@@ -668,7 +680,7 @@ async fn unindexed_blame_commit_is_hydrated_from_git() {
     let q = fallback_query();
     let h = hydrator::hydrate_blame_results(hydrator::HydrateInputs {
         storage: &storage,
-        blame_ranges: fallback_ranges("aaaaaaaaaaaa", u),
+        blame: committed(fallback_ranges("aaaaaaaaaaaa", u)),
         query: &q,
         repo_id: &id,
         git_fallback: Some(&lookup),
@@ -704,7 +716,7 @@ async fn commit_unknown_to_both_storage_and_git_is_still_skipped() {
     let with_empty = MapLookup(HashMap::new());
     let a = hydrator::hydrate_blame_results(hydrator::HydrateInputs {
         storage: &storage,
-        blame_ranges: fallback_ranges("aaaaaaaaaaaa", "missing"),
+        blame: committed(fallback_ranges("aaaaaaaaaaaa", "missing")),
         query: &q,
         repo_id: &id,
         git_fallback: Some(&with_empty),
@@ -714,7 +726,7 @@ async fn commit_unknown_to_both_storage_and_git_is_still_skipped() {
     .unwrap();
     let b = hydrator::hydrate_blame_results(hydrator::HydrateInputs {
         storage: &storage,
-        blame_ranges: fallback_ranges("aaaaaaaaaaaa", "missing"),
+        blame: committed(fallback_ranges("aaaaaaaaaaaa", "missing")),
         query: &q,
         repo_id: &id,
         git_fallback: None,
@@ -737,7 +749,7 @@ async fn no_fallback_keeps_legacy_behaviour() {
     let q = fallback_query();
     let h = hydrator::hydrate_blame_results(hydrator::HydrateInputs {
         storage: &storage,
-        blame_ranges: fallback_ranges("aaaaaaaaaaaa", "missing"),
+        blame: committed(fallback_ranges("aaaaaaaaaaaa", "missing")),
         query: &q,
         repo_id: &id,
         git_fallback: None,
@@ -779,4 +791,15 @@ async fn explain_change_with_fallback_hydrates_unindexed_commits_from_git() {
     assert_eq!(hits.len(), 2);
     assert_eq!(hits[0].commit_sha, u, "the git-hydrated commit is newest");
     assert!((meta.blame_coverage - 1.0).abs() < 1e-6);
+}
+
+// A newer client may talk to an older daemon, whose response lacks these.
+#[test]
+fn explain_meta_without_the_newer_fields_still_parses() {
+    let meta: ExplainMeta = serde_json::from_str(
+        r#"{"lines_queried":[1,2],"commits_unique":1,"blame_coverage":1.0,"limitation":null}"#,
+    )
+    .unwrap();
+    assert_eq!(meta.commits_total, 0);
+    assert!(meta.uncommitted_lines.is_empty());
 }

@@ -25,9 +25,13 @@ DO NOT USE for:
   - inspecting current code — use Grep/Read for that
   - general programming questions
 
+Line numbers are those of the file in the working tree. Uncommitted
+lines belong to no commit and are listed in uncommitted_lines.
+
 Returns: newest-first commits with messages, authors, dates, the
 specific blame_lines they own, diff excerpts, and
-provenance = \"EXACT\" (git blame is git-truth).";
+provenance = \"EXACT\" (git blame is git-truth), or \"INFERRED\" where a
+shallow clone's history stops. Check _meta.explain.limitation.";
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ExplainChangeInput {

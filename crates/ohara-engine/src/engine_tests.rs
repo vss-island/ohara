@@ -234,77 +234,6 @@ async fn invalidate_repo_drops_handle_and_meta() {
     );
 }
 
-#[allow(clippy::await_holding_lock)]
-#[tokio::test]
-async fn explain_change_blame_cache_hit_on_second_call() {
-    // Plan 21 Task E.1: calling explain_change twice for the same
-    // file on an unchanged HEAD must result in a BlameCache hit on
-    // the second call — i.e., Blamer::blame_range is NOT called a
-    // second time. We verify this indirectly by asserting that the
-    // second call returns an identical result without error, and that
-    // blame_cache_hits() increments.
-    let ohara_home = tempfile::tempdir().unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let _g = env_lock();
-    std::env::set_var("OHARA_HOME", ohara_home.path());
-    build_test_repo(tmp.path());
-
-    // Index so storage has the commit metadata.
-    let canonical = std::fs::canonicalize(tmp.path()).unwrap();
-    {
-        let walker = ohara_git::GitWalker::open(&canonical).unwrap();
-        let first = walker.first_commit_sha().unwrap();
-        let repo_id = ohara_core::types::RepoId::from_parts(&first, &canonical.to_string_lossy());
-        let db_path = ohara_core::paths::index_db_path(&repo_id).unwrap();
-        let storage: Arc<dyn ohara_core::Storage> =
-            Arc::new(ohara_storage::SqliteStorage::open(&db_path).await.unwrap());
-        let commit_src = Arc::new(ohara_git::GitCommitSource::open(&canonical).unwrap());
-        let symbol_src = Arc::new(ohara_parse::GitSymbolSource::open(&canonical).unwrap());
-        let indexer = ohara_core::Indexer::new(storage, Arc::new(DummyEmbedder));
-        indexer.run(&repo_id, commit_src, symbol_src).await.unwrap();
-    }
-
-    let engine = make_test_engine();
-    let q = ohara_core::explain::ExplainQuery {
-        file: "a.rs".into(),
-        line_start: 1,
-        line_end: 1,
-        k: 5,
-        include_diff: false,
-        include_related: false,
-    };
-
-    // First call: cache miss → Blamer runs → result cached.
-    let r1 = engine
-        .explain_change(&canonical, q.clone())
-        .await
-        .expect("first explain");
-
-    // Second call: cache hit → Blamer skipped → same result.
-    let r2 = engine
-        .explain_change(&canonical, q)
-        .await
-        .expect("second explain");
-
-    // Both calls must produce the same number of hits (single-commit repo).
-    assert_eq!(
-        r1.hits.len(),
-        r2.hits.len(),
-        "second call must return same result as first"
-    );
-    assert_eq!(
-        r1.hits.len(),
-        1,
-        "single-commit repo must produce exactly one blame hit"
-    );
-
-    assert_eq!(
-        engine.blame_cache_hits(),
-        1,
-        "second call must increment blame_cache_hits by 1"
-    );
-}
-
 // env_lock held across awaits intentionally — see note above the
 // explain_change test.
 #[allow(clippy::await_holding_lock)]
@@ -1957,4 +1886,76 @@ async fn linked_worktree_refreshes_a_snapshot_another_linked_worktree_replaced()
     let names = head_symbol_names(main.path()).await;
     assert!(names.contains(&"one_only".to_string()), "got {names:?}");
     assert!(!names.contains(&"two_only".to_string()), "got {names:?}");
+}
+
+// The engine keeps one blamer per worktree and lives as long as the daemon,
+// so nothing it cached before a change may answer a query made after it.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn explain_change_follows_range_edits_and_head_moves() {
+    let ohara_home = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let _g = env_lock();
+    std::env::set_var("OHARA_HOME", ohara_home.path());
+    build_test_repo(tmp.path());
+    let file = tmp.path().join("a.rs");
+    let committed = std::fs::read_to_string(&file).unwrap();
+
+    let engine = make_test_engine();
+    let explain = |line: u32| {
+        engine.explain_change(
+            tmp.path(),
+            ohara_core::explain::ExplainQuery {
+                file: "a.rs".into(),
+                line_start: line,
+                line_end: line,
+                k: 5,
+                include_diff: false,
+                include_related: false,
+            },
+        )
+    };
+    let lines = |out: &crate::ExplainResult| -> Vec<u32> {
+        out.hits
+            .iter()
+            .flat_map(|h| h.blame_lines.clone())
+            .collect()
+    };
+    let initial = explain(1).await.unwrap();
+    assert_eq!(lines(&initial), [1]);
+
+    std::fs::write(&file, format!("{committed}// two\n")).unwrap();
+    git_commit_all(tmp.path(), "append");
+    assert_eq!(lines(&explain(1).await.unwrap()), [1]);
+    assert_eq!(
+        lines(&explain(2).await.unwrap()),
+        [2],
+        "another range of the same file"
+    );
+
+    std::fs::write(&file, format!("// new\n{committed}// two\n")).unwrap();
+    assert_eq!(lines(&explain(1).await.unwrap()), Vec::<u32>::new());
+    let shifted = explain(2).await.unwrap();
+    assert_eq!(shifted.hits[0].commit_sha, initial.hits[0].commit_sha);
+}
+
+fn git_commit_all(dir: &std::path::Path, message: &str) {
+    let repo = git2::Repository::open(dir).unwrap();
+    let mut index = repo.index().unwrap();
+    index
+        .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+        .unwrap();
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let parent = repo.head().unwrap().peel_to_commit().unwrap();
+    let signature = git2::Signature::now("a", "a@a").unwrap();
+    repo.commit(
+        Some("HEAD"),
+        &signature,
+        &signature,
+        message,
+        &tree,
+        &[&parent],
+    )
+    .unwrap();
 }

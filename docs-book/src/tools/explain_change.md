@@ -3,9 +3,9 @@
 Git-archaeology over a specific file and line range. Two questions
 in one tool:
 
-1. **"Which commits introduced these lines?"** Backed by `git blame`,
-   exact attribution. Each blame `hits[i]` carries
-   `provenance = "EXACT"`.
+1. **"Which commits introduced these lines?"** Backed by `git blame`.
+   Each blame `hits[i]` carries `provenance = "EXACT"`, except at a
+   [shallow clone's boundary](#shallow-clones).
 2. **"What nearby changes shaped this area?"** Plan 12 enrichment.
    Contextual commits that touched the same file around the blame
    anchors, returned under `_meta.explain.related_commits` with
@@ -40,18 +40,47 @@ Schema source: `ExplainChangeInput` in
 |-------|------|---------|-------------|
 | `file` | string | required | Repo-relative file path (e.g. `src/auth.rs`). |
 | `line_start` | integer | `1` | 1-based start line, inclusive. |
-| `line_end` | integer | `0` | 1-based end line, inclusive. `0` is a sentinel meaning "end of file" — the server resolves it by reading the workdir checkout. |
+| `line_end` | integer | `0` | 1-based end line, inclusive, in the working-tree file. `0` is a sentinel meaning "end of file" — the server resolves it by reading the workdir checkout. |
 | `k` | integer | `5` | Number of commits to return; clamped to `1..=20`. |
 | `include_diff` | boolean | `true` | Include `diff_excerpt` in each hit. Set to `false` for a tighter response when only the blame attribution matters. |
-| `include_related` | boolean | CLI: `true` / MCP: `false` | Plan 12 Task 3.2 — attach contextual commits under `_meta.explain.related_commits`. CLI defaults to on so `ohara explain` answers include nearby context; MCP defaults to off to keep the response payload predictable. |
+
+Related commits are not an input: `ohara explain` always attaches them
+and the MCP tool never does, to keep its response payload predictable.
 
 If only `file` is provided, the tool explains the whole file (line 1
 through end-of-file) with the default `k = 5`.
 
+## Which lines are explained
+
+Line numbers refer to the file **in the working tree**, as your editor or
+`grep -n` shows it. Blame runs on the version at `HEAD`, and lines are
+mapped onto it through a diff, so uncommitted insertions and deletions
+above a line do not change its attribution. Checkout filters such as
+`core.autocrlf` are undone first.
+
+Lines that are not committed (staged or not) belong to no hit. They are
+listed in `uncommitted_lines`, lower `blame_coverage`, and are mentioned in
+`limitation`. A file that is not in `HEAD` (new, untracked or renamed and
+not committed) is entirely uncommitted; a file deleted from the working
+tree has no lines to explain.
+
+Rename following across commits is whatever libgit2's blame does by
+default; `ohara` adds none and does not report where history was cut by a
+rename.
+
+## Shallow clones
+
+A shallow clone's blame credits everything older than its history to the
+oldest commit it has. Hits for such a boundary commit carry
+`provenance = "INFERRED"` and `limitation` says to run
+`git fetch --unshallow`. A real root commit stays `EXACT`.
+
 ## Output shape
 
-A JSON document with `hits` and `_meta`. Each hit follows the
-`ExplainHit` shape from `ohara-core::explain`:
+The MCP tool returns a JSON document with `hits` and `_meta` (the CLI
+prints `hits` and `meta`, where `meta` is what MCP nests under
+`_meta.explain`). Each hit follows the `ExplainHit` shape from
+`ohara-core::explain`:
 
 ```json
 {
@@ -74,6 +103,7 @@ A JSON document with `hits` and `_meta`. Each hit follows the
     "explain": {
       "lines_queried": [40, 60],
       "commits_unique": 1,
+      "commits_total": 1,
       "blame_coverage": 1.0,
       "limitation": null,
       "related_commits": [
@@ -94,19 +124,26 @@ A JSON document with `hits` and `_meta`. Each hit follows the
 Notes on the `_meta.explain` block:
 
 - `lines_queried` reflects the **clamped** range (the server clamps
-  `line_end` to the file's actual length).
+  `line_end` to the working-tree file's length).
+- `commits_unique` counts the commits in `hits`; `commits_total` counts
+  the commits blame found. When `commits_total` is larger than `k`, only
+  the newest `k` are returned, so the commit where lines originated may be
+  missing, and `limitation` says so. Raise `k` (max 20) or narrow the
+  range.
 - `blame_coverage` is the fraction of queried lines that resolved to
   a commit: one the local index knows about, or one read from git by
-  the fallback below. Less than `1.0` means at least one line landed
-  on a commit that neither source could resolve (re-run `ohara index`
-  to backfill).
-- `limitation` is a free-form note when the result set is constrained
-  (e.g. "file does not exist in HEAD" or "file was renamed; pre-rename
-  history not reached").
+  the fallback below. Uncommitted lines and commits that neither source
+  can resolve lower it.
+- `uncommitted_lines` lists uncommitted lines as inclusive
+  `[first, last]` pairs, e.g. `[[1, 3], [9, 9]]`. It is omitted when
+  there are none.
+- `limitation` is `null`, or notes joined by `"; "` about uncommitted
+  lines, a shallow boundary, commits skipped or not indexed, truncation to
+  `k`, or an empty range.
 
 ### Commits not indexed yet
 
-Blame runs against the checkout's working tree, so it can name commits
+Blame runs against the checkout's `HEAD`, so it can name commits
 the index hasn't caught up with — a commit made a moment ago, or one
 on a worktree whose tip hasn't been indexed. Instead of dropping those
 lines, `explain_change` reads the commit's message, author and date
@@ -118,10 +155,11 @@ names them, with SHAs shortened to 7 characters:
 2 commit(s) not yet indexed: metadata from git, no diff excerpt (a1b2c3d, e4f5a6b)
 ```
 
-If the same response also skipped commits that git couldn't resolve,
-both notes appear, joined by `"; "`, the skipped note first. Run
+Run
 `ohara index` (or let the post-commit hook do it) to get diff excerpts
 for them.
+### Related commits
+
 - `related_commits` (plan 12) is the file-scope context list — commits
   that touched the same file near each blame anchor. **These are NOT
   proof of line-level ownership**; they're labelled
@@ -138,7 +176,8 @@ for them.
 | Field | Provenance | Meaning |
 |---|---|---|
 | `hits[i]` | `EXACT` | This commit introduced these specific lines (git blame). |
-| `_meta.explain.related_commits[i]` | `INFERRED` | This commit touched the same file in the same time window, but doesn't necessarily own these lines. Use as context, not proof. |
+| `hits[i]` | `INFERRED` | Shallow boundary: the lines are at least this old. |
+| `_meta.explain.related_commits[i]` | `INFERRED` | This commit touched the same file just before or after an anchor, but doesn't necessarily own these lines. Use as context, not proof. |
 
 ### Secrets and ignored files
 
