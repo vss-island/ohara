@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2027-01-01
+
 ### Security
 
 - **Secrets in git history are no longer handed out.** `find_pattern` and
@@ -817,7 +819,8 @@ the build-from-source path on older distros.
 - Pin rmcp to `=0.1.5` for stable API surface ([9935c7b](https://github.com/vss96/ohara/commit/9935c7bf369d6a7ecce5366d38ef43186b762599))
 - Drop dead `OharaServer::embedder` field ([0acf38a](https://github.com/vss96/ohara/commit/0acf38a97c5c2d9f35bec7f37009088647898512))
 
-[Unreleased]: https://github.com/vss96/ohara/compare/v0.14.3...HEAD
+[Unreleased]: https://github.com/vss96/ohara/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/vss96/ohara/compare/v0.14.3...v0.15.0
 [0.14.3]: https://github.com/vss96/ohara/compare/v0.14.2...v0.14.3
 [0.14.2]: https://github.com/vss96/ohara/compare/v0.14.1...v0.14.2
 [0.14.1]: https://github.com/vss96/ohara/compare/v0.14.0...v0.14.1
