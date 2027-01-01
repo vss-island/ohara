@@ -45,6 +45,7 @@ fn removes_jwts_and_bearer_tokens() {
         "c2lnbmF0dXJl",
     ]);
     assert_removed(&format!("+let session = \"{jwt}\";\n"), &jwt);
+    assert_removed(&format!("+use session_{jwt} here\n"), &jwt);
     let opaque = fake(&["zqLm4", "9fK2", "xT7vQ", "b81Wd", "03NcR"]);
     assert_removed(
         &format!("+curl -H \"Authorization: Bearer {opaque}\" https://x.test\n"),
@@ -86,6 +87,27 @@ fn removes_literals_assigned_to_secret_names() {
         let text = line.replace("{}", &secret);
         assert_removed(&text, &secret);
         assert_eq!(redact(&text), line.replace("{}", "[REDACTED]"));
+    }
+}
+
+/// Git repeats an earlier line of the file after `@@ ... @@`, cut at 80 bytes.
+#[test]
+fn removes_secrets_from_hunk_header_context() {
+    let secret = fake(&["zqLm4", "9fK2", "xT7vQ"]);
+    for line in [
+        "@@ -9,7 +9,7 @@ password: {}\n context\n",
+        "@@ -9 +9 @@ spring.datasource.password={}\n",
+        "@@ -9,7 +9,7 @@ const API_KEY: &str = \"{}\n",
+    ] {
+        let text = line.replace("{}", &secret);
+        assert_removed(&text, &secret);
+        assert_eq!(redact(&text), line.replace("{}", "[REDACTED]"));
+    }
+    for line in [
+        "@@ -1,2 +1,2 @@ fn parse(token: &str) -> Token {\n",
+        "@@ -1,2 +1,2 @@ password: String,\n",
+    ] {
+        assert_eq!(redact(line), line);
     }
 }
 

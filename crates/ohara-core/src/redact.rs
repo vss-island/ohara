@@ -37,7 +37,7 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
         | \bsk-(?:proj|ant|svcacct|admin)-[A-Za-z0-9_-]{20,}
         | \bsk-[A-Za-z0-9]{32,}
         | \bnpm_[A-Za-z0-9]{36}
-        | \beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+
+        | eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+
         )",
     )
 });
@@ -50,10 +50,22 @@ static URL_PASSWORD: LazyLock<Regex> =
 static BEARER: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"\b[Bb]earer[ \t]+(?P<v>[A-Za-z0-9._~+/=-]{16,})"));
 
+/// From a secret-named key to where its value starts: an optional type
+/// annotation and the assignment.
+const ASSIGNMENT: &str = r#"(?:\\?["'])?\]?(?:[ \t]*:[ \t]*&?(?:'[a-z_]+[ \t]+)?[a-z_][a-z0-9_<>]{0,40})?[ \t]*(?:=>|:=|=|:)[ \t]*"#;
+
 /// `secret_name = "literal"` in code, JSON, YAML and friends.
 static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
     pattern(&format!(
-        r#"(?i)(?P<k>{SECRET_KEY})(?:\\?["'])?\]?(?:[ \t]*:[ \t]*&?(?:'[a-z_]+[ \t]+)?[a-z_][a-z0-9_<>]{{0,40}})?[ \t]*(?:=>|:=|=|:)[ \t]*(?:"(?P<v>(?:\\.|[^"\\\n])*)"|'(?P<s>(?:\\.|[^'\\\n])*)'|`(?P<b>[^`\n]*)`)"#
+        r#"(?i)(?P<k>{SECRET_KEY}){ASSIGNMENT}(?:"(?P<v>(?:\\.|[^"\\\n])*)"|'(?P<s>(?:\\.|[^'\\\n])*)'|`(?P<b>[^`\n]*)`)"#
+    ))
+});
+
+/// [`QUOTED`] without its closing quote: git repeats an earlier line of the
+/// file in the hunk header and cuts it short.
+static CUT_QUOTED: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(&format!(
+        r#"(?im)^@@ [^@\n]*@@ [^\n]*?(?P<k>{SECRET_KEY}){ASSIGNMENT}["'`](?P<v>[^"'`\r\n]+)\r?$"#
     ))
 });
 
@@ -64,10 +76,11 @@ static ENVIRONMENT: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
-/// A whole `secret_name: literal` line, as in YAML, INI and properties.
+/// A whole `secret_name: literal` line, as in YAML, INI and properties, also
+/// where a hunk header repeats it.
 static CONFIG_LINE: LazyLock<Regex> = LazyLock::new(|| {
     pattern(&format!(
-        r#"(?im)^[+ -]?[ \t]*(?:- )?(?:export )?[a-z0-9_.-]*{SECRET_KEY}(?:[ \t]*=[ \t]*|:[ \t]+)(?P<v>[^\s"'`()\[\]{{}}<>,;]{{8,}})[ \t]*(?:#.*)?\r?$"#
+        r#"(?im)^(?:@@ [^@\n]*@@ )?[+ -]?[ \t]*(?:- )?(?:export )?[a-z0-9_.-]*{SECRET_KEY}(?:[ \t]*=[ \t]*|:[ \t]+)(?P<v>[^\s"'`()\[\]{{}}<>,;]{{8,}})[ \t]*(?:#.*)?\r?$"#
     ))
 });
 
@@ -89,6 +102,9 @@ pub fn redact(text: &str) -> Cow<'_, str> {
     out = replace(out, &URL_PASSWORD, |_, value| !is_placeholder(value));
     out = replace(out, &BEARER, |_, value| has_letter_and_digit(value));
     out = replace(out, &QUOTED, |captures, value| {
+        is_quoted_secret(&captures["k"], value)
+    });
+    out = replace(out, &CUT_QUOTED, |captures, value| {
         is_quoted_secret(&captures["k"], value)
     });
     out = redact_environment(out);
