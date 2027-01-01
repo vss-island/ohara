@@ -125,8 +125,8 @@ Shared in-process retrieval engine and Unix-socket daemon runner
 (`crates/ohara-engine/src/`). Owns:
 
 - **`RetrievalEngine`** — shared lazy embedder, lazy reranker (with
-  tiered idle unload), per-repo storage handles, and four LRU caches
-  (`AncestryCache`, `BlameCache`, `EmbeddingCache`, `MetaCache`).
+  tiered idle unload), per-repo storage handles, and three caches
+  (`AncestryCache`, `EmbeddingCache`, `MetaCache`).
 - **`daemon` / `server` / `ipc`** — socket listener, readiness file,
   registry heartbeat, graceful shutdown (`SHUTDOWN_GRACE = 5s`), and
   serialized per-repo index/prune jobs (`EnsureIndexed`, `IndexTip`,

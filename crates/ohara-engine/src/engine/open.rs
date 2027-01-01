@@ -135,7 +135,7 @@ impl RetrievalEngine {
     }
 
     /// Evict the cached [`RepoStore`], **every** [`RepoHandle`] of the
-    /// same repository (all worktrees), and their meta / blame cache
+    /// same repository (all worktrees), and their meta cache
     /// entries.
     ///
     /// After this call, the next [`open_repo`][Self::open_repo] for any

@@ -1,23 +1,50 @@
 //! `git2::blame_file` wrapper: maps a contiguous, 1-based, inclusive
-//! line range to one entry per distinct commit-of-origin.
+//! range of working-tree lines to one entry per distinct commit-of-origin.
 //!
 //! Plan 5 / Track A. Mirrors the `Repository: !Sync` pattern from
 //! `GitWalker` / `GitCommitSource` — all blame work runs inside
-//! `tokio::task::spawn_blocking` over an `Arc<Mutex<Repository>>` so
-//! the tool stays usable from async callers.
+//! `tokio::task::spawn_blocking` so the tool stays usable from async
+//! callers.
+//!
+//! Every call opens the repository afresh: a long-lived handle keeps parsed
+//! commits, whose parents change when a shallow clone is deepened.
 
-use anyhow::{Context, Result};
-use git2::Repository;
-use ohara_core::count_lines;
-use ohara_core::explain::{BlameRange, BlameSource, CommitLookup};
+use crate::worktree::{head_lines, history_repository};
+use anyhow::{bail, Context, Result};
+use git2::{BlameOptions, Oid, Repository};
+use lru::LruCache;
+use ohara_core::explain::{Blame, BlameRange, BlameSource, CommitLookup};
 use ohara_core::types::CommitMeta;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashSet};
+use std::num::NonZeroUsize;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+/// LRU capacity of [`HistoryCache`], in files.
+const CACHED_FILES: usize = 64;
+
+/// What a HEAD blame depends on. It is immutable for a given key, so nothing
+/// ever needs invalidating; working-tree edits are applied after the lookup.
+#[derive(PartialEq, Eq, Hash)]
+struct HistoryKey {
+    head: Oid,
+    file: String,
+    /// Content of `$GIT_COMMON_DIR/shallow`.
+    shallow: String,
+}
+
+/// The commit of origin of each line of a file at HEAD.
+struct History {
+    lines: Vec<Oid>,
+    /// Commits in `lines` whose parents a shallow clone left out.
+    boundaries: HashSet<Oid>,
+}
+
+type HistoryCache = Mutex<LruCache<HistoryKey, Arc<History>>>;
 
 pub struct Blamer {
     repo_path: PathBuf,
-    repo: Arc<Mutex<Repository>>,
+    cache: Arc<HistoryCache>,
 }
 
 impl Blamer {
@@ -26,10 +53,11 @@ impl Blamer {
     /// `anyhow::Error` so the CLI / MCP callers get a useful message.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let canonical = path.as_ref().to_path_buf();
-        let repo = Repository::discover(&canonical).context("discover git repo")?;
+        Repository::discover(&canonical).context("discover git repo")?;
+        let capacity = NonZeroUsize::new(CACHED_FILES).unwrap_or(NonZeroUsize::MIN);
         Ok(Self {
             repo_path: canonical,
-            repo: Arc::new(Mutex::new(repo)),
+            cache: Arc::new(Mutex::new(LruCache::new(capacity))),
         })
     }
 
@@ -48,19 +76,15 @@ impl BlameSource for Blamer {
         file: &str,
         line_start: u32,
         line_end: u32,
-    ) -> ohara_core::Result<Vec<BlameRange>> {
-        // git2::Repository is !Sync and `blame_file` is synchronous +
-        // potentially expensive on long histories. Mirror the GitWalker
-        // pattern: hop through Arc<Mutex<Repository>> + spawn_blocking
-        // so we don't block the async runtime.
-        let repo = self.repo.clone();
+    ) -> ohara_core::Result<Blame> {
+        // libgit2 is synchronous and blame is potentially expensive on long
+        // histories, so don't block the async runtime.
+        let path = self.repo_path.clone();
+        let cache = self.cache.clone();
         let file = file.to_string();
-        tokio::task::spawn_blocking(move || -> ohara_core::Result<Vec<BlameRange>> {
-            let guard = repo
-                .lock()
-                .map_err(|e| ohara_core::OhraError::Git(format!("repo lock poisoned: {e}")))?;
-            blame_range_sync(&guard, &file, line_start, line_end)
-                .map_err(|e| ohara_core::OhraError::Git(e.to_string()))
+        tokio::task::spawn_blocking(move || {
+            blame_range_sync(&path, &cache, &file, line_start, line_end)
+                .map_err(|e| ohara_core::OhraError::Git(format!("{e:#}")))
         })
         .await
         .map_err(|e| ohara_core::OhraError::Git(e.to_string()))?
@@ -70,16 +94,17 @@ impl BlameSource for Blamer {
 #[async_trait::async_trait]
 impl CommitLookup for Blamer {
     async fn commit_meta(&self, sha: &str) -> ohara_core::Result<Option<CommitMeta>> {
-        let repo = self.repo.clone();
+        let path = self.repo_path.clone();
         let sha = sha.to_string();
         tokio::task::spawn_blocking(move || -> ohara_core::Result<Option<CommitMeta>> {
-            let guard = repo
-                .lock()
-                .map_err(|e| ohara_core::OhraError::Git(format!("repo lock poisoned: {e}")))?;
-            let Ok(oid) = git2::Oid::from_str(&sha) else {
+            let history = Repository::discover(&path)
+                .context("discover git repo")
+                .and_then(|checkout| history_repository(&checkout))
+                .map_err(|e| ohara_core::OhraError::Git(format!("{e:#}")))?;
+            let Ok(oid) = Oid::from_str(&sha) else {
                 return Ok(None);
             };
-            let Ok(commit) = guard.find_commit(oid) else {
+            let Ok(commit) = history.find_commit(oid) else {
                 return Ok(None);
             };
             Ok(Some(crate::walker::commit_meta(&commit)))
@@ -89,58 +114,131 @@ impl CommitLookup for Blamer {
     }
 }
 
-/// Internal helper: synchronous core of `blame_range`. Lives in its
-/// own free function so the async wrapper stays a thin layer over
-/// `tokio::task::spawn_blocking`. Marked `pub(crate)` to keep it out
-/// of the crate's public surface but still visible to the unit tests
-/// in this module.
-pub(crate) fn blame_range_sync(
-    repo: &Repository,
+/// `file` without `.` components, as git trees spell it.
+fn repo_relative(file: &str) -> Result<String> {
+    let mut parts = Vec::new();
+    for component in Path::new(file).components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => parts.push(part.to_string_lossy()),
+            _ => bail!("file must be a path relative to the repository root: {file}"),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+fn blame_range_sync(
+    path: &Path,
+    cache: &HistoryCache,
     file: &str,
     line_start: u32,
     line_end: u32,
-) -> Result<Vec<BlameRange>> {
+) -> Result<Blame> {
     if line_start == 0 || line_end < line_start {
-        return Ok(Vec::new());
+        return Ok(Blame::default());
     }
+    let file = repo_relative(file)?;
+    let checkout = Repository::discover(path).context("discover git repo")?;
+    let history = history_repository(&checkout)?;
+    // An unborn HEAD has committed nothing.
+    let head = checkout.head().ok().and_then(|h| h.peel_to_commit().ok());
+    let tree = head
+        .as_ref()
+        .map(|c| c.tree())
+        .transpose()
+        .context("HEAD tree")?;
+    let map = head_lines(&checkout, tree.as_ref(), &file)?;
 
-    // Clamp `line_end` to the file's actual length so `blame.get_line`
-    // doesn't return None for every out-of-range line. The blame works
-    // off the workdir checkout, matching `git blame`'s default semantic.
-    let workdir = repo.workdir().context("repo has no workdir (bare repo?)")?;
-    let on_disk = workdir.join(file);
-    let line_count = match std::fs::read_to_string(&on_disk) {
-        Ok(s) => count_lines(&s),
-        Err(_) => 0,
+    let first = line_start as usize - 1;
+    let end = map.len().min(line_end as usize);
+    let Some(queried) = map.get(first..end) else {
+        return Ok(Blame::default());
     };
-    if line_count == 0 {
-        return Ok(Vec::new());
-    }
-    let end = line_end.min(line_count);
-    if end < line_start {
-        return Ok(Vec::new());
-    }
-
-    let blame = repo
-        .blame_file(Path::new(file), None)
-        .context("blame_file")?;
+    let origins = match head {
+        Some(head) if queried.iter().any(Option::is_some) => {
+            Some(head_history(&history, cache, head.id(), &file)?)
+        }
+        _ => None,
+    };
 
     // BTreeMap so the per-commit lines come out sorted, and final
     // iteration order is deterministic across runs (alphabetical by
     // SHA — recency ordering is the orchestrator's job, not blame's).
-    let mut by_sha: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-    for line in line_start..=end {
-        // git2's `get_line` is 1-based.
-        if let Some(hunk) = blame.get_line(line as usize) {
-            let sha = hunk.final_commit_id().to_string();
-            by_sha.entry(sha).or_default().push(line);
+    let mut by_commit: BTreeMap<Oid, Vec<u32>> = BTreeMap::new();
+    let mut uncommitted_lines = Vec::new();
+    for (line, head_line) in (line_start..).zip(queried) {
+        let origin = head_line.and_then(|n| origins.as_ref()?.lines.get(n as usize - 1));
+        match origin {
+            Some(&oid) => by_commit.entry(oid).or_default().push(line),
+            None => uncommitted_lines.push(line),
+        }
+    }
+    let ranges = by_commit
+        .into_iter()
+        .map(|(oid, lines)| BlameRange {
+            commit_sha: oid.to_string(),
+            lines,
+            shallow_boundary: origins
+                .as_ref()
+                .is_some_and(|h| h.boundaries.contains(&oid)),
+        })
+        .collect();
+    Ok(Blame {
+        ranges,
+        uncommitted_lines,
+    })
+}
+
+/// Blame of the whole of `file` at `head`, cached.
+fn head_history(
+    repo: &Repository,
+    cache: &HistoryCache,
+    head: Oid,
+    file: &str,
+) -> Result<Arc<History>> {
+    let shallow = std::fs::read_to_string(repo.path().join("shallow")).unwrap_or_default();
+    let key = HistoryKey {
+        head,
+        file: file.to_string(),
+        shallow,
+    };
+    // A poisoned lock only costs the caching.
+    if let Some(hit) = cache.lock().ok().and_then(|mut c| c.get(&key).cloned()) {
+        return Ok(hit);
+    }
+
+    let mut options = BlameOptions::new();
+    options.newest_commit(head);
+    let blame = repo
+        .blame_file(Path::new(file), Some(&mut options))
+        .context("blame_file")?;
+    let mut lines = Vec::new();
+    for hunk in blame.iter() {
+        lines.resize(lines.len() + hunk.lines_in_hunk(), hunk.final_commit_id());
+    }
+
+    // `shallow` also lists real root commits when the clone depth reaches
+    // them; only a commit that records a parent was cut off.
+    let mut boundaries = HashSet::new();
+    for oid in key.shallow.lines().filter_map(|l| Oid::from_str(l).ok()) {
+        if !lines.contains(&oid) {
+            continue;
+        }
+        let commit = repo.find_commit(oid).context("shallow commit")?;
+        let header = commit.raw_header_bytes();
+        if header
+            .split(|&b| b == b'\n')
+            .any(|l| l.starts_with(b"parent "))
+        {
+            boundaries.insert(oid);
         }
     }
 
-    Ok(by_sha
-        .into_iter()
-        .map(|(commit_sha, lines)| BlameRange { commit_sha, lines })
-        .collect())
+    let history = Arc::new(History { lines, boundaries });
+    if let Ok(mut cache) = cache.lock() {
+        cache.put(key, history.clone());
+    }
+    Ok(history)
 }
 
 #[cfg(test)]
@@ -199,7 +297,7 @@ mod tests {
             "initial",
         );
         let blamer = Blamer::open(dir.path()).unwrap();
-        let out = blamer.blame_range("src.rs", 1, 3).await.unwrap();
+        let out = blamer.blame_range("src.rs", 1, 3).await.unwrap().ranges;
         assert_eq!(out.len(), 1, "single-author range collapses to one entry");
         assert_eq!(out[0].lines, vec![1, 2, 3]);
         assert!(!out[0].commit_sha.is_empty());
@@ -226,7 +324,7 @@ mod tests {
         assert_ne!(head_after_first, head_after_second);
 
         let blamer = Blamer::open(dir.path()).unwrap();
-        let out = blamer.blame_range("src.rs", 1, 6).await.unwrap();
+        let out = blamer.blame_range("src.rs", 1, 6).await.unwrap().ranges;
         assert_eq!(out.len(), 2, "two distinct origin commits");
         // The BTreeMap ordering is alphabetical-by-sha; assert against the
         // membership rather than order so the test isn't flaky.
@@ -248,7 +346,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         init_with_one_file(dir.path(), &["a", "b", "c"], "initial");
         let blamer = Blamer::open(dir.path()).unwrap();
-        let out = blamer.blame_range("src.rs", 1, 999).await.unwrap();
+        let out = blamer.blame_range("src.rs", 1, 999).await.unwrap().ranges;
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].lines, vec![1, 2, 3]);
     }
@@ -267,5 +365,42 @@ mod tests {
         let missing = "1".repeat(40);
         assert!(blamer.commit_meta(&missing).await.unwrap().is_none());
         assert!(blamer.commit_meta("not-a-sha").await.unwrap().is_none());
+    }
+
+    // The daemon keeps one `Blamer` for as long as it runs.
+    #[tokio::test]
+    async fn one_blamer_sees_an_unshallow() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = dir.path().join("origin");
+        let repo = init_with_one_file(
+            &{
+                fs::create_dir(&origin).unwrap();
+                origin.clone()
+            },
+            &["a"],
+            "first",
+        );
+        append_commit(&origin, &repo, &["b"], "second");
+        let git = |at: &Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(at)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        let url = format!("file://{}", origin.display());
+        git(dir.path(), &["clone", "-q", "--depth", "1", &url, "clone"]);
+        let clone = dir.path().join("clone");
+
+        let blamer = Blamer::open(&clone).unwrap();
+        let shallow = blamer.blame_range("src.rs", 1, 2).await.unwrap().ranges;
+        assert_eq!(shallow.len(), 1);
+        assert!(shallow[0].shallow_boundary);
+
+        git(&clone, &["fetch", "-q", "--unshallow"]);
+        let full = blamer.blame_range("src.rs", 1, 2).await.unwrap().ranges;
+        assert_eq!(full.len(), 2);
+        assert!(full.iter().all(|r| !r.shallow_boundary));
     }
 }

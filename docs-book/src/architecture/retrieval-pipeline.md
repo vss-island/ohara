@@ -189,10 +189,11 @@ when `CompatibilityStatus` is `NeedsRebuild`.
 
 ![explain_change flow using git blame, index hydration, git CommitLookup fallback, and neighboring commits](../diagrams/explain-change-flow.excalidraw)
 
-1. `BlameSource::blame_range` calls `git2::Repository::blame_file`
-   (cached via `BlameCache` in `ohara-engine`).
+1. `BlameSource::blame_range` calls `git2::Repository::blame_file` at
+   `HEAD` (cached per `HEAD`, file and shallow state) and maps
+   working-tree line numbers onto it through a HEAD-to-workdir diff.
 2. Matched commits hydrate from SQLite with full `diff_excerpt` and
-   `provenance: "EXACT"`.
+   `provenance: "EXACT"` (`"INFERRED"` at a shallow boundary).
 3. Commits blame finds that the index hasn't caught up with fall back
    to `CommitLookup::commit_meta` straight from git (empty
    `diff_excerpt`, noted in `_meta.explain.limitation`).

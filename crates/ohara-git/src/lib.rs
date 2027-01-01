@@ -15,6 +15,7 @@ pub mod head;
 pub mod identity;
 pub mod visibility;
 pub mod walker;
+mod worktree;
 
 pub use blame::Blamer;
 pub use head::read_head;

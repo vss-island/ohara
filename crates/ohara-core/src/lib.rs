@@ -27,7 +27,7 @@ pub mod worktree;
 pub use diff_text::{count_lines, truncate_diff, DIFF_EXCERPT_MAX_LINES};
 pub use embed::{EmbedMode, EmbeddingProvider};
 pub use error::{OhraError, Result};
-pub use explain::{BlameRange, BlameSource, ExplainHit, ExplainMeta, ExplainQuery};
+pub use explain::{Blame, BlameRange, BlameSource, ExplainHit, ExplainMeta, ExplainQuery};
 pub use ignore::{IgnoreFilter, LayeredIgnore, BUILT_IN_DEFAULTS};
 pub use index_metadata::{
     compose_hint, runtime_metadata_from, CompatibilityStatus, RuntimeIndexMetadata,

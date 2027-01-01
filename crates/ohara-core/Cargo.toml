@@ -15,7 +15,6 @@ chrono.workspace = true
 sha2.workspace = true
 hex.workspace = true
 async-trait.workspace = true
-git2.workspace = true
 # `macros` for tokio::join! in the retrieval lanes.
 # `rt` + `sync` added for plan-28 actor pipeline (tokio::spawn,
 # tokio::sync::mpsc, tokio::sync::Mutex). `rt` enables task spawning;

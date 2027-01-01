@@ -48,12 +48,14 @@ ohara explain src/auth.rs --lines 1:50 | jq -r '.hits[0].commit_sha'
 
 ## Notes
 
-- Line numbers are 1-based and inclusive on both bounds. Open-ended
-  ranges resolve `END = 0` to the file's actual last line by reading
-  the workdir checkout.
-- Every result has `provenance = "EXACT"` — `explain_change` is
-  backed by `git blame`, not embeddings.
-- The `_meta.explain.blame_coverage` field reports the fraction of
-  queried lines attributed to a known commit. Less than `1.0` means
-  some lines landed on a SHA older than the local watermark — re-run
-  `ohara index` to backfill.
+- Line numbers are 1-based, inclusive, and refer to the file in the
+  working tree. Open-ended ranges resolve to its last line.
+- Uncommitted lines are attributed to no commit and listed in
+  `meta.uncommitted_lines`.
+- Hits are `provenance = "EXACT"` (`git blame`, not embeddings), except at
+  a shallow clone's boundary, which is `"INFERRED"`.
+- `meta.commits_total` larger than `meta.commits_unique` means `--k` cut
+  older commits.
+- `meta.blame_coverage` is the fraction of queried lines attributed to a
+  commit. `meta.limitation` says why it is below `1.0`. See
+  [`explain_change`](../tools/explain_change.md) for details.
