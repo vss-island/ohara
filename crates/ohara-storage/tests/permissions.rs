@@ -80,4 +80,14 @@ async fn ohara_state_is_owner_only_when_created_and_when_reopened() {
     SqliteTaskStore::open_default().await.unwrap();
     assert_eq!(mode(&default_home), 0o700);
     assert_eq!(mode(user.path()), 0o755);
+
+    // So is a daemon's, which is told the same directory with symlinks in
+    // its path resolved.
+    let linked_user = shared.path().join("linked-user");
+    std::os::unix::fs::symlink(user.path(), &linked_user).unwrap();
+    set_mode(&default_home, 0o755);
+    std::env::set_var("HOME", &linked_user);
+    std::env::set_var("OHARA_HOME", default_home.canonicalize().unwrap());
+    SqliteTaskStore::open_default().await.unwrap();
+    assert_eq!(mode(&default_home), 0o700);
 }
