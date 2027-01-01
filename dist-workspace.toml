@@ -34,6 +34,11 @@ install-updater = true
 # stay CPU-only by default — the feature only flips on for the
 # released binary path. See plan-8 / multi-dist RFC.
 features = ["coreml"]
+# Nothing is published unless the model-backed end-to-end tests pass. This
+# hook (unlike `plan-jobs` and `host-jobs`) is one the `host` job waits on
+# and checks the result of. See .github/workflows/e2e.yml.
+local-artifacts-jobs = ["./e2e"]
+github-custom-job-permissions = { "e2e" = { contents = "read" } }
 # cargo-dist hardcodes workflow permissions to `contents: write` only. GitHub also
 # requires `workflows: write` when `gh release create --target` applies to a commit
 # that touches `.github/workflows/**` (403 otherwise; cli/cli#9514). We extend
@@ -51,6 +56,11 @@ features = ["coreml"]
 #      matters because some of them run `dist host`, which loads the
 #      onnxruntime prebuilt for sanity checks.
 allow-dirty = ["ci"]
+
+# cargo-dist 0.31 defaults Apple Silicon to `macos-14`, which GitHub has
+# retired.
+[dist.github-custom-runners.aarch64-apple-darwin]
+runner = "macos-15"
 
 # Override cargo-dist 0.31's `DEFAULT_LINUX_RUNNER = ubuntu-22.04`. The
 # rc.12 onnxruntime prebuilt that fastembed 5.13 transitively pulls

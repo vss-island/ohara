@@ -1,6 +1,7 @@
+use crate::client::DaemonHome;
 use crate::error::EngineError;
 use crate::lifecycle::{DaemonLifecycle, ProcessLauncher};
-use crate::registry::Registry;
+use crate::registry::{DaemonRecord, Registry};
 use std::path::{Path, PathBuf};
 
 /// A live or newly-spawned daemon the client can connect to.
@@ -12,7 +13,8 @@ pub struct DaemonHandle {
     pub spawned: bool,
 }
 
-/// Locate a compatible running daemon or spawn a fresh one.
+/// Locate a compatible running daemon or spawn a fresh one. Compatible means
+/// the same version and the same `OHARA_HOME` as this process.
 ///
 /// Returns `Ok(None)` when daemon use is disabled either by the caller
 /// (`no_daemon = true`) or by the environment (`CI=true` and
@@ -36,26 +38,47 @@ pub fn find_or_spawn_daemon(
     }
     let reg = Registry::open(registry_path)
         .map_err(|e| EngineError::Internal(format!("registry open: {e}")))?;
+    let home = DaemonHome::current()?;
     let launcher = ProcessLauncher {
+        home: home.clone(),
         ohara_binary: ohara_binary.to_path_buf(),
         ohara_version: ohara_version.into(),
         registry_path: registry_path.to_path_buf(),
     };
-    DaemonLifecycle::new(reg, ohara_version, ohara_git_sha, launcher)
+    DaemonLifecycle::new(reg, ohara_version, ohara_git_sha, home, launcher)
         .acquire()
         .map(Some)
 }
 
+/// Live daemons of this binary's version serving this process's
+/// `OHARA_HOME`. Registry trouble counts as none.
+pub fn local_daemons() -> Vec<DaemonRecord> {
+    let lookup = || -> Option<Vec<DaemonRecord>> {
+        let home = DaemonHome::current().ok()?;
+        let registry = Registry::open(registry_path().ok()?).ok()?;
+        let mut alive = registry.list_alive().ok()?;
+        alive.retain(|d| d.serves(env!("CARGO_PKG_VERSION"), &home));
+        Some(alive)
+    };
+    lookup().unwrap_or_default()
+}
+
+/// File name of the registry. Releases up to 0.14.3 use
+/// [`LEGACY_REGISTRY_FILE`] and rewrite it without the fields they do not
+/// know, so records that carry a home need a file of their own.
+pub(crate) const REGISTRY_FILE: &str = "registry-v2.json";
+pub(crate) const LEGACY_REGISTRY_FILE: &str = "registry.json";
+
 /// Return the platform-appropriate path for the daemon registry file.
 ///
-/// - macOS: `~/Library/Caches/ohara/daemon/<version>/registry.json`
-/// - Linux/other: `${XDG_CACHE_HOME:-~/.cache}/ohara/daemon/<version>/registry.json`
+/// - macOS: `~/Library/Caches/ohara/daemon/<version>/registry-v2.json`
+/// - Linux/other: `${XDG_CACHE_HOME:-~/.cache}/ohara/daemon/<version>/registry-v2.json`
 pub fn registry_path() -> crate::Result<PathBuf> {
     let base = registry_base()?;
     Ok(base
         .join("daemon")
         .join(env!("CARGO_PKG_VERSION"))
-        .join("registry.json"))
+        .join(REGISTRY_FILE))
 }
 
 fn registry_base() -> crate::Result<PathBuf> {

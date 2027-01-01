@@ -10,9 +10,8 @@ use super::{noop_report, up_to_date, Args};
 use crate::commands::provider::ProviderArg;
 use anyhow::{anyhow, Result};
 use ohara_core::IndexerReport;
-use ohara_engine::client::{registry_path, try_daemon_write, DaemonRoute};
+use ohara_engine::client::{local_daemons, try_daemon_write, DaemonRoute};
 use ohara_engine::ipc::{ErrorCode, Request, RequestMethod};
-use ohara_engine::registry::Registry;
 use ohara_engine::EnsureIndexedOutcome;
 use ohara_git::RepoIdentity;
 use std::path::{Path, PathBuf};
@@ -61,15 +60,10 @@ fn explicit_tuning(args: &Args) -> bool {
         || args.resources != crate::resources::ResourcesArg::Auto
 }
 
-/// Socket of a live daemon built from this binary's version, if any.
-/// Registry trouble counts as "none": indexing then proceeds in-process.
+/// Socket of a live daemon of this version serving this `OHARA_HOME`, if
+/// any.
 pub(crate) fn alive_same_version_socket() -> Option<PathBuf> {
-    let reg = Registry::open(registry_path().ok()?).ok()?;
-    reg.list_alive()
-        .ok()?
-        .into_iter()
-        .find(|d| d.ohara_version == env!("CARGO_PKG_VERSION"))
-        .map(|d| d.socket_path)
+    local_daemons().into_iter().next().map(|d| d.socket_path)
 }
 
 /// Run the incremental pass on a live daemon when [`choose_route`] says so.

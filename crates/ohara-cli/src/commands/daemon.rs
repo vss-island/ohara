@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::Subcommand;
 use ohara_engine::client::{registry_path, Client};
 use ohara_engine::ipc::{Request, RequestMethod};
-use ohara_engine::registry::Registry;
+use ohara_engine::registry::{DaemonRecord, Registry};
 use tracing;
 
 #[derive(Subcommand, Debug)]
@@ -13,9 +13,17 @@ pub enum DaemonAction {
     List,
     /// Show currently-alive, healthy daemons and their idle time.
     Status,
-    /// Ask every alive daemon to shut down. Each finishes a running index
+    /// Ask every alive daemon, whatever its home, to shut down. Each finishes a running index
     /// job first, then removes its own entry.
     Stop,
+}
+
+/// The data directory a daemon serves, for display.
+fn home_label(record: &DaemonRecord) -> String {
+    match &record.ohara_home {
+        Some(home) => home.as_path().display().to_string(),
+        None => "?".into(),
+    }
 }
 
 pub async fn run(action: DaemonAction) -> Result<()> {
@@ -25,15 +33,16 @@ pub async fn run(action: DaemonAction) -> Result<()> {
     match action {
         DaemonAction::List => {
             let all = reg.list().map_err(|e| anyhow::anyhow!("list: {e}"))?;
-            println!("PID\tVERSION\tSTARTED\tHEALTH\tSOCKET");
+            println!("PID\tVERSION\tSTARTED\tHEALTH\tSOCKET\tHOME");
             for d in all {
                 println!(
-                    "{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}",
                     d.pid,
                     d.ohara_version,
                     d.started_at_unix,
                     d.last_health_unix,
-                    d.socket_path.display()
+                    d.socket_path.display(),
+                    home_label(&d)
                 );
             }
         }
@@ -47,8 +56,12 @@ pub async fn run(action: DaemonAction) -> Result<()> {
             for d in alive {
                 let last_heartbeat = now.saturating_sub(d.last_health_unix);
                 println!(
-                    "{}\t{}\tstarted_at={}\tlast_heartbeat={}s",
-                    d.pid, d.ohara_version, d.started_at_unix, last_heartbeat
+                    "{}\t{}\tstarted_at={}\tlast_heartbeat={}s\thome={}",
+                    d.pid,
+                    d.ohara_version,
+                    d.started_at_unix,
+                    last_heartbeat,
+                    home_label(&d)
                 );
             }
         }

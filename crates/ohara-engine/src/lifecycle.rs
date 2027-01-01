@@ -5,7 +5,7 @@
 //!
 //! Phases, all on the client side under the registry's exclusive lock:
 //! 1. **Pick** — prune dead / stale records, reuse a live record whose
-//!    `ohara_version` matches.
+//!    `ohara_version` and `OHARA_HOME` match.
 //! 2. **Launch** — otherwise ask the [`DaemonLauncher`] to start one; the
 //!    production [`ProcessLauncher`] fork/execs `ohara serve`, waits for
 //!    its readiness file, and reaps a child that misses the deadline.
@@ -17,7 +17,7 @@
 //! `last_health_unix` fresh so the pick phase does not prune it.
 
 use crate::client::spawn::{runtime_dir, spawn_daemon, SpawnedDaemon};
-use crate::client::DaemonHandle;
+use crate::client::{DaemonHandle, DaemonHome};
 use crate::error::EngineError;
 use crate::registry::{DaemonRecord, Registry};
 use std::path::{Path, PathBuf};
@@ -40,6 +40,7 @@ pub struct ProcessLauncher {
     pub ohara_binary: PathBuf,
     pub ohara_version: String,
     pub registry_path: PathBuf,
+    pub home: DaemonHome,
 }
 
 impl DaemonLauncher for ProcessLauncher {
@@ -49,15 +50,18 @@ impl DaemonLauncher for ProcessLauncher {
             &runtime_dir(),
             &self.ohara_version,
             &self.registry_path,
+            &self.home,
         )
     }
 }
 
-/// Acquire-side owner of the daemon lifecycle for one `ohara` version.
+/// Acquire-side owner of the daemon lifecycle for one `ohara` version and
+/// `OHARA_HOME`.
 pub struct DaemonLifecycle<L: DaemonLauncher> {
     registry: Registry,
     ohara_version: String,
     ohara_git_sha: String,
+    home: DaemonHome,
     launcher: L,
 }
 
@@ -66,18 +70,20 @@ impl<L: DaemonLauncher> DaemonLifecycle<L> {
         registry: Registry,
         ohara_version: impl Into<String>,
         ohara_git_sha: impl Into<String>,
+        home: DaemonHome,
         launcher: L,
     ) -> Self {
         Self {
             registry,
             ohara_version: ohara_version.into(),
             ohara_git_sha: ohara_git_sha.into(),
+            home,
             launcher,
         }
     }
 
-    /// Return a live same-version daemon, launching and registering one
-    /// if none exists. Atomic with respect to other clients: the whole
+    /// Return a live daemon of this version and home, launching and
+    /// registering one if none exists. Atomic with respect to other clients: the whole
     /// pick → launch → register sequence runs under the registry lock, and
     /// a failed launch registers nothing.
     pub fn acquire(&self) -> crate::Result<DaemonHandle> {
@@ -89,7 +95,7 @@ impl<L: DaemonLauncher> DaemonLifecycle<L> {
     fn pick_or_launch(&self, daemons: &mut Vec<DaemonRecord>) -> crate::Result<DaemonHandle> {
         if let Some(existing) = daemons
             .iter()
-            .find(|d| d.ohara_version == self.ohara_version)
+            .find(|d| d.serves(&self.ohara_version, &self.home))
         {
             return Ok(DaemonHandle {
                 socket_path: existing.socket_path.clone(),
@@ -109,6 +115,7 @@ impl<L: DaemonLauncher> DaemonLifecycle<L> {
             ohara_git_sha: Some(self.ohara_git_sha.clone()),
             started_at_unix: now,
             last_health_unix: now,
+            ohara_home: Some(self.home.clone()),
         });
         Ok(DaemonHandle {
             socket_path: launched.socket_path,
@@ -194,6 +201,10 @@ mod tests {
         }
     }
 
+    fn home(path: &str) -> DaemonHome {
+        DaemonHome::resolve(Path::new(path)).unwrap()
+    }
+
     fn registry(dir: &tempfile::TempDir) -> Registry {
         Registry::open(dir.path().join("registry.json")).unwrap()
     }
@@ -202,7 +213,7 @@ mod tests {
     fn acquire_launches_and_registers_when_registry_is_empty() {
         let dir = tempdir().unwrap();
         let launcher = FakeLauncher::ok();
-        let lc = DaemonLifecycle::new(registry(&dir), "1.2.3", "sha", &launcher);
+        let lc = DaemonLifecycle::new(registry(&dir), "1.2.3", "sha", home("/h"), &launcher);
         let h = lc.acquire().unwrap();
         assert!(h.spawned);
         assert_eq!(h.pid, std::process::id());
@@ -218,7 +229,7 @@ mod tests {
     fn acquire_reuses_a_live_same_version_daemon_without_launching() {
         let dir = tempdir().unwrap();
         let launcher = FakeLauncher::ok();
-        let lc = DaemonLifecycle::new(registry(&dir), "1.2.3", "sha", &launcher);
+        let lc = DaemonLifecycle::new(registry(&dir), "1.2.3", "sha", home("/h"), &launcher);
         let first = lc.acquire().unwrap();
         let second = lc.acquire().unwrap();
         assert!(!second.spawned);
@@ -237,10 +248,11 @@ mod tests {
                 ohara_git_sha: None,
                 started_at_unix: now_unix(),
                 last_health_unix: now_unix(),
+                ohara_home: Some(home("/h")),
             })
             .unwrap();
         let launcher = FakeLauncher::ok();
-        let lc = DaemonLifecycle::new(registry(&dir), "1.2.3", "sha", &launcher);
+        let lc = DaemonLifecycle::new(registry(&dir), "1.2.3", "sha", home("/h"), &launcher);
         let h = lc.acquire().unwrap();
         assert!(h.spawned);
         assert_eq!(launcher.launches.get(), 1);
@@ -251,7 +263,7 @@ mod tests {
     fn failed_launch_registers_nothing() {
         let dir = tempdir().unwrap();
         let launcher = FakeLauncher::failing();
-        let lc = DaemonLifecycle::new(registry(&dir), "1.2.3", "sha", &launcher);
+        let lc = DaemonLifecycle::new(registry(&dir), "1.2.3", "sha", home("/h"), &launcher);
         assert!(lc.acquire().is_err());
         assert!(registry(&dir).list().unwrap().is_empty());
     }
@@ -268,6 +280,7 @@ mod tests {
             ohara_git_sha: None,
             started_at_unix: now_unix(),
             last_health_unix: now_unix() - 60,
+            ohara_home: None,
         })
         .unwrap();
         heartbeat(&path, std::process::id());

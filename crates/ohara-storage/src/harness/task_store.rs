@@ -40,6 +40,10 @@ impl SqliteTaskStore {
     /// Open `$OHARA_HOME/harness.sqlite`.
     pub async fn open_default() -> Result<Self> {
         let home = ohara_core::paths::ohara_home()?;
+        // Task directories hold worktrees and agent transcripts. Making
+        // their root private here covers everything later written below it.
+        ohara_core::paths::create_private_dir(&home.join("tasks"))
+            .map_err(|e| OhraError::Storage(format!("create task dir: {e}")))?;
         Self::open(&home.join("harness.sqlite")).await
     }
 

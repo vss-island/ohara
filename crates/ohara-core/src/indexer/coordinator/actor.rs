@@ -160,7 +160,7 @@ pub(super) async fn run_actor_pipeline(
                             .fetch_add(r.new_hunks, std::sync::atomic::Ordering::Relaxed)
                             + r.new_hunks;
                         progress_arc.commit_done(done, hunks);
-                        if done % PROGRESS_INTERVAL == 0 {
+                        if done.is_multiple_of(PROGRESS_INTERVAL) {
                             tracing::info!(
                                 commits_done = done,
                                 new_hunks = hunks,

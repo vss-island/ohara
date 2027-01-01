@@ -1,0 +1,19 @@
+# The model-backed end-to-end tests, which are `#[ignore]`d in a normal run:
+#
+#   cargo nextest run --profile e2e --run-ignored only \
+#     -p ohara-cli -p ohara-engine -p ohara-embed
+#
+# This is an allowlist. Keep it that way: `ohara-harness` has ignored tests
+# that run paid agent CLIs, and `tests/perf` has ignored benchmarks. Neither
+# may run in CI or gate a release.
+[profile.e2e]
+default-filter = """
+    package(ohara-cli)
+    | (package(ohara-engine) & (binary(daemon_e2e_happy) | test(/^client::spawn::tests::/)))
+    | (package(ohara-embed) & test(/^fastembed::tests::/))
+"""
+# One at a time: each model-loading test can take several GB of memory, and
+# they share `fixtures/tiny/repo` and the model cache.
+test-threads = 1
+slow-timeout = { period = "120s", terminate-after = 5 }
+fail-fast = false
