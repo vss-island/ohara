@@ -737,6 +737,29 @@ async fn commit_unknown_to_both_storage_and_git_is_still_skipped() {
     assert_eq!(a.limitation, b.limitation);
 }
 
+/// Raising `k` cannot bring back a commit that nothing could resolve.
+#[tokio::test]
+async fn unresolved_commits_are_not_reported_as_cut_by_k() {
+    let mut storage = FakeStorageOrch::new();
+    storage.seed_commit(cm("aaaaaaaaaaaa", 1_000, "indexed change"));
+    let blamer = ScriptedBlamer {
+        out: fallback_ranges("aaaaaaaaaaaa", "missing"),
+        last_args: Mutex::new(None),
+    };
+    let query = ExplainQuery {
+        k: 1,
+        ..fallback_query()
+    };
+    let id = RepoId::from_parts("first", "/r");
+    let (hits, meta) = explain_change(&storage, &blamer, &id, &query)
+        .await
+        .unwrap();
+    assert_eq!((hits.len(), meta.commits_total), (1, 2));
+    let note = meta.limitation.unwrap();
+    assert!(note.contains("skipped"), "{note}");
+    assert!(!note.contains("raise k"), "{note}");
+}
+
 #[tokio::test]
 async fn no_fallback_keeps_legacy_behaviour() {
     let mut storage = FakeStorageOrch::new();
