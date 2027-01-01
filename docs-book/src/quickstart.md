@@ -4,75 +4,93 @@ Five minutes from `curl | sh` to "Claude can ask the past how I solved
 this before." Assumes the [install](./install.md) is done and both
 `ohara` and `ohara-mcp` are on `PATH`.
 
-## 1. Index a repo
+::: steps
 
-Pick a real repo with some history (the demo is more compelling on
-something with a few hundred commits than on a fresh `git init`):
+1. ## 1. Index a repo
 
-```sh
-cd ~/code/some-real-repo
-ohara index
-```
+   Pick a real repo with some history (more compelling with a few
+   hundred commits than a fresh `git init`):
 
-The first run downloads the BGE-small embedding model (~80 MB,
-one-time) and then walks every commit, embedding diffs and extracting
-HEAD-snapshot symbols. On a small repo this finishes in seconds; on a
-QuestDB-class polyglot codebase it currently takes a while — see the
-[v0.6 throughput RFC](https://github.com/vss96/ohara/blob/main/docs/superpowers/specs/2026-05-01-ohara-v0.6-indexing-throughput-rfc.md).
+   ```sh
+   cd ~/code/some-real-repo
+   ohara index
+   ```
 
-The index lives at `$OHARA_HOME/<repo-id>/index.sqlite` (defaults to
-`~/.ohara/`). Nothing leaves your machine.
+   > [!TIP]
+   > On Apple Silicon, pass `ohara index --embed-provider coreml` to
+   > use the fixed-shape fp32 CoreML embedder (~3× CPU throughput).
+   > For giant monorepos, run `ohara plan` first to inspect commit
+   > share and generate `.oharaignore` suggestions.
 
-## 2. Install the post-commit hook
+   The first run downloads the quantized BGE-small model (~80 MB,
+   one-time), walks every commit, embeds diffs, and extracts
+   HEAD-snapshot symbols. The index lives at
+   `$OHARA_HOME/<repo-id>/index.sqlite` (defaults to `~/.ohara/`).
+   Nothing leaves your machine.
 
-So the index stays fresh as you commit:
+2. ## 2. Install the post-commit hook
 
-```sh
-ohara init
-```
+   Keep the index fresh automatically as you commit:
 
-This drops a managed block into `.git/hooks/post-commit` that runs
-`ohara index --incremental` after every commit. The hook is wrapped in
-fence comments (`# >>> ohara managed >>>` … `# <<< ohara managed <<<`),
-so re-running `ohara init` is idempotent and your existing hook
-content is preserved. The hook fails-closed if `ohara` isn't on
-`PATH` — it never blocks a commit.
+   ```sh
+   ohara init
+   ```
 
-If you also want a CLAUDE.md stanza describing the tool:
+   This drops a managed fenced block (`# >>> ohara managed >>>` …
+   `# <<< ohara managed <<<`) into `.git/hooks/post-commit` that runs
+   `ohara index --incremental` after every commit. Re-running
+   `ohara init` is idempotent, preserves existing hook lines, and
+   fails-closed if `ohara` isn't on `PATH` so it never blocks commits.
 
-```sh
-ohara init --write-claude-md
-```
+   Optionally append an ohara stanza to `CLAUDE.md`:
 
-See [`ohara init`](./cli/init.md) for the full flag set.
+   ```sh
+   ohara init --write-claude-md
+   ```
 
-## 3. Run a query
+   See [`ohara init`](./cli/init.md) for the full flag set.
 
-Sanity-check the index from the CLI before wiring into Claude:
+3. ## 3. Run a query
 
-```sh
-ohara query --query "retry with backoff" --k 3
-```
+   Sanity-check the index from the CLI before wiring into an MCP
+   client:
 
-The output is the same JSON envelope the MCP `find_pattern` tool
-returns. Each hit carries the commit SHA, message, file path, a
-truncated diff excerpt, similarity / recency / combined scores, and
-provenance.
+   ::: code-group
+   ```sh [find_pattern (CLI)]
+   ohara query --query "retry with backoff" --k 3
+   ```
 
-## 4. Wire into Claude Code
+   ```sh [explain_change (CLI)]
+   ohara explain src/http/retry.rs --lines 1:40 --k 3
+   ```
 
-Point Claude at `ohara-mcp` and you're done — see
-[Wiring into MCP clients](./mcp-clients.md) for the
-`claude_desktop_config.json` snippet. Both
-[`find_pattern`](./tools/find_pattern.md) and
-[`explain_change`](./tools/explain_change.md) become available to
-Claude in any session whose working directory matches an indexed
-repo.
+   ```sh [Fast (no rerank)]
+   ohara query --query "retry with backoff" --k 3 --no-rerank
+   ```
+   :::
+
+   `ohara query` prints the same JSON envelope the MCP `find_pattern`
+   tool returns: commit SHA, message, file path, truncated diff
+   excerpt, similarity / recency / combined scores, and
+   `provenance: "INFERRED"`. The first query auto-spawns the shared
+   `ohara serve` daemon to keep models warm (`--no-daemon` opts out).
+
+4. ## 4. Wire into Claude Code
+
+   Point Claude at `ohara-mcp` — see
+   [Wiring into MCP clients](./mcp-clients.md) for the plugin and
+   per-client config snippets. Both
+   [`find_pattern`](./tools/find_pattern.md) and
+   [`explain_change`](./tools/explain_change.md) become available in
+   any session whose working directory matches an indexed repo.
+
+:::
 
 ## What next?
 
-- Learn what the MCP tools do: [`find_pattern`](./tools/find_pattern.md),
-  [`explain_change`](./tools/explain_change.md).
-- Check on an index: [`ohara status`](./cli/status.md).
-- Understand what the index actually contains:
-  [Architecture overview](./architecture/overview.md).
+::: cards
+- [`find_pattern`](./tools/find_pattern.md) Semantic search over git history with five-lane fusion and cross-encoder rerank.
+- [`explain_change`](./tools/explain_change.md) Deterministic `git blame` archaeology with neighboring commit context.
+- [`ohara status`](./cli/status.md) Inspect freshness, worktree tips, and index compatibility verdicts.
+- [Architecture overview](./architecture/overview.md) Explore the crate graph, SQLite schema, and abort-resume design.
+:::

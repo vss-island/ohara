@@ -222,6 +222,14 @@ recovery commands:
 Full design + the per-verdict table live in
 [`docs-book/src/architecture/indexing.md`](https://vsslog.dev/ohara/architecture/indexing.html#index-compatibility-v07).
 
+## Documentation
+
+Browse the full visual documentation at [vsslog.dev/ohara](https://vsslog.dev/ohara/):
+
+- [Quickstart](https://vsslog.dev/ohara/quickstart.html) · [Install](https://vsslog.dev/ohara/install.html) · [Wiring into MCP clients](https://vsslog.dev/ohara/mcp-clients.html)
+- [Architecture overview](https://vsslog.dev/ohara/architecture/overview.html) · [Retrieval pipeline](https://vsslog.dev/ohara/architecture/retrieval-pipeline.html) · [Storage schema](https://vsslog.dev/ohara/architecture/storage.html)
+- [Language support](https://vsslog.dev/ohara/architecture/languages.html) · [Indexing & abort-resume](https://vsslog.dev/ohara/architecture/indexing.html)
+
 ## Layout
 
 See `docs/superpowers/specs/2026-04-30-ohara-context-engine-design.md` for the
