@@ -53,6 +53,11 @@ keeps it readable by you only (`ohara_core::paths`):
 - Symlinks are not followed. If a path cannot be changed (another user
   owns it, or the filesystem is read-only), ohara warns and carries on.
 
+The daemon's socket lives in `$XDG_RUNTIME_DIR/ohara`, or otherwise in
+`$TMPDIR/ohara-<uid>` (`/tmp` if `TMPDIR` is unset). ohara uses that
+directory only if it is a real directory that you own, and sets it to
+`0700`. Otherwise it warns and runs without the daemon.
+
 ## Tables
 
 ### V1 — initial schema

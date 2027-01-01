@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now `0700` and `0600`, and existing installs are tightened the next time
   ohara opens them. An existing directory you chose as `OHARA_HOME` keeps its
   own mode; what ohara stores inside it is private.
+- **The daemon socket directory is checked before use.** ohara no longer uses
+  one in `/tmp` that is a symlink or belongs to another user; it warns and
+  runs without the daemon.
 
 ### Changed
 
