@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The daemon socket directory is checked before use.** ohara no longer uses
   one in `/tmp` that is a symlink or belongs to another user; it warns and
   runs without the daemon.
+- Updated the locked TLS, HTTP and JSON dependencies (rustls, openssl, h2,
+  quinn-proto, serde_json and others) past their published advisories.
 
 ### Changed
 
@@ -47,11 +49,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   INT8 reranker is unchanged.
 - The opt-in INT8 reranker is now cached next to the other models, so it is
   downloaded once more after upgrading.
-
-### Security
-
-- Updated the locked TLS, HTTP and JSON dependencies (rustls, openssl, h2,
-  quinn-proto, serde_json and others) past their published advisories.
 
 ### Fixed
 
