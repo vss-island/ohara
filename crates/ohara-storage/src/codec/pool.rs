@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use deadpool_sqlite::{Config, Hook, HookError, Manager, Metrics, Pool, Runtime};
+use ohara_core::paths;
 use rusqlite::Connection;
 use std::path::Path;
 use std::sync::Once;
@@ -31,9 +32,7 @@ impl SqlitePoolBuilder {
     }
 
     pub async fn build(self) -> Result<Pool> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).context("create index dir")?;
-        }
+        prepare_database_files(&self.path)?;
         // Register sqlite-vec as a sqlite auto-extension exactly once per process so every
         // connection (current and future, including ones the pool lazily opens) gets the
         // `vec0` virtual table and `vec_version()` SQL function.
@@ -75,6 +74,22 @@ impl SqlitePoolBuilder {
             .map_err(|e| anyhow::anyhow!("build pool: {e}"))?;
         Ok(pool)
     }
+}
+
+/// Make the database at `path` and its directory owner-only before SQLite
+/// opens it. SQLite gives new `-wal`/`-shm` files the main file's mode; the
+/// ones an earlier version left behind are tightened here.
+fn prepare_database_files(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        paths::create_private_dir(parent).context("create index dir")?;
+    }
+    paths::create_private_file(path).context("create database file")?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        paths::restrict_to_owner(Path::new(&sidecar));
+    }
+    Ok(())
 }
 
 /// Install a per-connection trace callback that emits one

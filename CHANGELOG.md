@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Other local users can no longer read your index.** With the usual umask,
+  ohara's directories were created `0755` and its databases `0644`. They are
+  now `0700` and `0600`, and existing installs are tightened the next time
+  ohara opens them. An existing directory you chose as `OHARA_HOME` keeps its
+  own mode; what ohara stores inside it is private.
+
 ### Changed
 
 - **Faster on repositories with a long history.** Checking which search

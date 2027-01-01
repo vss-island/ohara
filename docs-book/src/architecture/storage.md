@@ -35,6 +35,24 @@ The database uses:
 
 :::
 
+## File permissions
+
+The index contains your code and history, so on Linux and macOS ohara
+keeps it readable by you only (`ohara_core::paths`):
+
+- Directories ohara creates get mode `0700`, and database files
+  (`index.sqlite`, `harness.sqlite` and their `-wal`/`-shm` files) get
+  `0600` from the moment they exist.
+- Files and directories left readable by earlier versions are tightened
+  the next time ohara opens them. `tasks/` is tightened when the task log
+  is opened, and each repo's directory when that repo's index is.
+- `~/.ohara` itself is tightened too. If `OHARA_HOME` points at a
+  directory that already exists, ohara leaves that directory's mode alone,
+  since it may hold other things; what ohara stores inside it is still
+  private. Run `chmod 700` on it yourself if it is ohara's alone.
+- Symlinks are not followed. If a path cannot be changed (another user
+  owns it, or the filesystem is read-only), ohara warns and carries on.
+
 ## Tables
 
 ### V1 — initial schema
