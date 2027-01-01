@@ -97,14 +97,14 @@ reachable from `HEAD` that no indexed tip covers. If zero, it prints
 `index up-to-date at <sha>` and exits immediately without loading any
 model or opening a write transaction.
 
-When there is work, it delegates to a running same-version daemon if
-reachable; otherwise it runs in-process.
+When there is work, it delegates to a running daemon of the same version
+and `OHARA_HOME` if reachable; otherwise it runs in-process.
 
 ## Worktrees and the daemon writer
 
 A clone and its linked worktrees share one index (`worktree_key = ''`
-for main, `.git/worktrees/<name>` for linked worktrees). When a
-same-version `ohara serve` daemon is running,
+for main, `.git/worktrees/<name>` for linked worktrees). When an
+`ohara serve` daemon of the same version and `OHARA_HOME` is running,
 `ohara index --incremental` hands the pass to it so one writer owns
 the store and the warm embedder is reused.
 

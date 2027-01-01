@@ -19,7 +19,7 @@ ohara index [PATH] [-i | --interactive] [--incremental] [--force] \
 |------|---------|-------------|
 | `PATH` (positional) | `.` | Path to the repo. |
 | `-i`, `--interactive` | off | Launch a guided wizard that prompts for embedding provider, resource intensity, index mode, and (opt-in) advanced knobs, previews the equivalent command, then runs it. Requires a TTY. Other tuning flags are ignored when `-i` is set — the wizard owns the tuning. |
-| `--incremental` | off | Skip the indexer (and embedder init) when every commit reachable from HEAD is already covered by an indexed tip. Used by the post-commit hook to make no-op re-indexes nearly free. When there is work and an `ohara serve` daemon of the same version is running, the pass runs in the daemon (see [Worktrees](#worktrees)). |
+| `--incremental` | off | Skip the indexer (and embedder init) when every commit reachable from HEAD is already covered by an indexed tip. Used by the post-commit hook to make no-op re-indexes nearly free. When there is work and an `ohara serve` daemon of the same version and `OHARA_HOME` is running, the pass runs in the daemon (see [Worktrees](#worktrees)). |
 | `--force` | off | Re-extract HEAD symbols and replace the snapshot in one transaction (the old one stays until the new one is ready). Used after upgrades that change the AST chunker. Wins over `--incremental` if both are set; commit/hunk history is untouched. In a linked worktree it leaves HEAD symbols alone once the main checkout has been indexed (they follow the main checkout). |
 | `--rebuild` | off | **Destructive.** Delete the entire index for this repo and rebuild from scratch. Stronger than `--force` (which only refreshes HEAD-symbol rows). Used when `ohara status` reports `compatibility: needs rebuild` (the binary's embedder dimension or model differs from what the index was built with). Requires `--yes` to confirm; conflicts with `--incremental` and `--force`. |
 | `--yes` | off | Confirm a destructive operation. Currently only valid alongside `--rebuild`. |
@@ -147,8 +147,8 @@ each worktree only see commits its own `HEAD` reaches.
   `warning: --rebuild from linked worktree '<name>' drops the index shared by all worktrees of this clone`
   on stderr before deleting. Only that worktree's HEAD is re-indexed;
   run `ohara index` in every other worktree afterwards.
-- `--incremental` runs in a running same-version `ohara serve` daemon
-  when there is one, so the daemon stays the single writer and its
+- `--incremental` runs in a running `ohara serve` daemon of the same
+  version and `OHARA_HOME` when there is one, so the daemon stays the single writer and its
   warm embedder is reused. `ohara index` never starts a daemon for
   this. It indexes in-process when no daemon is running, the daemon
   can't be reached, or the repo has no index yet. If the daemon

@@ -11,6 +11,8 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::client::DaemonHome;
+
 #[cfg(unix)]
 use libc;
 
@@ -44,6 +46,18 @@ pub struct DaemonRecord {
     /// Seconds since epoch of the most recent successful health ping (0 if
     /// never checked).
     pub last_health_unix: u64,
+    /// The data directory the daemon serves. `None` in records written by
+    /// releases that did not note it; such a daemon is never picked.
+    #[serde(default)]
+    pub ohara_home: Option<DaemonHome>,
+}
+
+impl DaemonRecord {
+    /// True when a client of `ohara_version` working in `home` may use this
+    /// daemon.
+    pub fn serves(&self, ohara_version: &str, home: &DaemonHome) -> bool {
+        self.ohara_version == ohara_version && self.ohara_home.as_ref() == Some(home)
+    }
 }
 
 // ── Internal file envelope ────────────────────────────────────────────────────
@@ -273,6 +287,7 @@ mod tests {
             ohara_git_sha: Some("abc1234".to_string()),
             started_at_unix: 1_700_000_000,
             last_health_unix: 0,
+            ohara_home: None,
         }
     }
 
@@ -326,6 +341,7 @@ mod tests {
             ohara_version: "0.7.4".to_string(),
             ohara_git_sha: None,
             started_at_unix: now_unix(),
+            ohara_home: None,
         })
         .unwrap();
         let alive = r.list_alive().unwrap();
@@ -340,6 +356,7 @@ mod tests {
             ohara_git_sha: None,
             started_at_unix: 1_700_000_000,
             last_health_unix: 0,
+            ohara_home: None,
         }
     }
 
@@ -408,6 +425,7 @@ mod tests {
                         ohara_git_sha: None,
                         started_at_unix: 1,
                         last_health_unix: now_unix(),
+                        ohara_home: None,
                     };
                     daemons.push(rec.clone());
                     rec.pid

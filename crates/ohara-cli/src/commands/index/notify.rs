@@ -2,27 +2,17 @@
 
 use std::path::{Path, PathBuf};
 
-/// Best-effort: notify every alive daemon that `repo_path` was re-indexed
-/// (or pruned),
-/// except `skip` (the daemon that ran a routed index already refreshed
-/// its own caches).
+/// Best-effort: notify every alive daemon serving this `OHARA_HOME` that
+/// `repo_path` was re-indexed (or pruned), except `skip` (the daemon that
+/// ran a routed index already refreshed its own caches).
 ///
 /// Failures at any step (registry missing, daemon down, IPC error) are
-/// silently discarded — the next `list_alive` call prunes stale records.
+/// silently discarded — the next registry lookup prunes stale records.
 pub(crate) async fn notify_daemons_of_invalidation(repo_path: &Path, skip: Option<&Path>) {
-    use ohara_engine::client::{registry_path, Client};
+    use ohara_engine::client::{local_daemons, Client};
     use ohara_engine::ipc::{Request, RequestMethod};
-    use ohara_engine::registry::Registry;
 
-    let Ok(reg_path) = registry_path() else {
-        return;
-    };
-    let Ok(reg) = Registry::open(&reg_path) else {
-        return;
-    };
-    let Ok(alive) = reg.list_alive() else {
-        return;
-    };
+    let alive = local_daemons();
     let sockets = sockets_to_notify(alive.into_iter().map(|d| d.socket_path).collect(), skip);
     for socket in sockets {
         let req = Request {

@@ -132,6 +132,15 @@ Shared in-process retrieval engine and Unix-socket daemon runner
   serialized per-repo index/prune jobs (`EnsureIndexed`, `IndexTip`,
   `PruneUnreachable`).
 
+A daemon serves one version and one `OHARA_HOME`. The CLI and
+`ohara-mcp` reuse it only when both match their own, and otherwise start
+another, so several can run side by side. Homes are compared as real
+directories (relative paths, symlinks and trailing slashes don't matter).
+The registry is `daemon/<version>/registry-v2.json` under the OS cache
+directory (`~/Library/Caches/ohara` on macOS, `$XDG_CACHE_HOME/ohara` or
+`~/.cache/ohara` elsewhere). `ohara daemon list` and `status` show each
+daemon's home; `ohara daemon stop` stops all of them.
+
 ### `ohara-harness`
 
 Outcome harness library (`crates/ohara-harness/src/`) backing

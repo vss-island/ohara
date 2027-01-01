@@ -1,9 +1,11 @@
 pub mod discover;
+pub mod home;
 pub mod outcome;
 pub mod spawn;
 pub mod transport;
 pub mod try_call;
-pub use discover::{find_or_spawn_daemon, registry_path, DaemonHandle};
+pub use discover::{find_or_spawn_daemon, local_daemons, registry_path, DaemonHandle};
+pub use home::DaemonHome;
 pub use outcome::{rebuild_refusal, DaemonCallResult, DaemonRoute, REBUILD_REMEDY};
 pub use spawn::{runtime_dir, spawn_daemon, SpawnedDaemon};
 pub use transport::Client;
