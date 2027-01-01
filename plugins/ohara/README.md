@@ -45,13 +45,14 @@ The MCP server queries whatever index exists for the spawning client's CWD.
 ## Supported platforms
 
 - macOS aarch64 (Apple Silicon)
-- macOS x86_64 (Intel)
 - Linux x86_64
 - Linux aarch64
 
 Windows is not shipped as a release binary (ort_sys link issue, see the
 ohara `dist-workspace.toml`). WSL users can use the Linux x86_64 binary.
-Other targets must build `ohara-mcp` from source and put it on `PATH`.
+Other targets, including Intel Macs, have no release binary: build
+`ohara-mcp` from source and register it as an MCP server yourself instead
+of using this plugin.
 
 ## Configuration
 

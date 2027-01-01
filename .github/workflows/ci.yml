@@ -1,13 +1,18 @@
 # CI for pull requests and main pushes.
 #
-# Runs the four checks every change must pass per CONTRIBUTING.md §13:
+# The `build + test` job runs the checks every change must pass per
+# CONTRIBUTING.md §13:
 #   1. cargo fmt --all -- --check       (formatting clean)
 #   2. cargo clippy ... -- -D warnings  (lint clean, all targets, all features)
 #   3. cargo nextest run --workspace    (tests pass; #[ignore]'d perf tests skipped)
 #
-# Heavy-by-design tests (the perf harnesses in tests/perf/) are #[ignore]'d
-# and excluded from `cargo nextest run --workspace`, so this job stays fast and
-# does not need fastembed model downloads or the medium ripgrep fixture.
+# Heavy-by-design tests are #[ignore]'d and excluded from
+# `cargo nextest run --workspace`, so this job stays fast and does not need
+# fastembed model downloads. The model-backed end-to-end tests run in the
+# `e2e` job (e2e.yml); the perf harnesses in tests/perf/ never run here.
+#
+# `macos release build` builds both binaries the way the install docs say to.
+# Only a release (LTO) build on macOS catches its link failures.
 #
 # Security note: this workflow does not consume user-controlled inputs
 # (PR titles, commit messages, issue bodies) inside any `run:` block. All
@@ -84,3 +89,51 @@ jobs:
             echo "::error::package.json version ($PACKAGE_V) != plugin.json version ($PLUGIN_V) — keep both plugin manifests in lockstep"
             exit 1
           fi
+
+  e2e:
+    name: e2e
+    uses: ./.github/workflows/e2e.yml
+
+  macos-release-build:
+    name: macos release build
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      FASTEMBED_CACHE_DIR: ${{ github.workspace }}/.fastembed_cache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain (stable)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-release
+
+      - name: cargo build --release
+        run: cargo build --release
+
+      - name: Model cache
+        uses: actions/cache@v4
+        with:
+          path: .fastembed_cache
+          key: smoke-models-${{ runner.os }}-${{ hashFiles('crates/ohara-embed/src/fastembed.rs') }}
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          export OHARA_HOME="$RUNNER_TEMP/ohara-home"
+          target/release/ohara --version
+          target/release/ohara --help > /dev/null
+          target/release/ohara-mcp --help > /dev/null
+          ./fixtures/build_tiny.sh
+          target/release/ohara --no-daemon index --embed-provider cpu fixtures/tiny/repo
+          target/release/ohara --no-daemon query --query "retry with exponential backoff" \
+            --embed-provider cpu --no-rerank fixtures/tiny/repo | tee "$RUNNER_TEMP/query.txt"
+          grep -q "retry" "$RUNNER_TEMP/query.txt"
