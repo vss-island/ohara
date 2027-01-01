@@ -282,6 +282,30 @@ fn linked_worktree_of_a_shallow_clone_reports_the_boundary() {
     assert_boundary_is_not_exact(&f.explain(&linked, &[]), &second, &third);
 }
 
+// MCP `explain_change` reports index status too, which counts commits.
+#[test]
+fn index_status_works_in_a_linked_worktree_of_a_shallow_clone() {
+    let (f, clone, _, _) = shallow_clone();
+    let linked = f.root.path().join("linked");
+    git(
+        &clone,
+        &["worktree", "add", "-q", linked.to_str().unwrap(), "HEAD"],
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_ohara"))
+        .env("OHARA_HOME", f.root.path().join("ohara-home"))
+        .args(["--no-daemon", "status"])
+        .arg(&linked)
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn a_real_root_commit_stays_exact() {
     let f = Fixture::new();

@@ -1,3 +1,4 @@
+use crate::worktree::history_repository;
 use anyhow::{Context, Result};
 use git2::{Repository, Sort};
 use ohara_core::types::CommitMeta;
@@ -102,8 +103,9 @@ impl GitWalker {
     /// Number of commits [`Self::list_commits_hiding`] would return, without
     /// loading them.
     pub fn count_commits_hiding(&self, hide: &[&str]) -> Result<u64> {
-        let mut walk = self.repo.revwalk()?;
-        walk.push_head()?;
+        let history = history_repository(&self.repo)?;
+        let mut walk = history.revwalk()?;
+        walk.push(self.repo.head()?.peel_to_commit()?.id())?;
         self.hide_known(&mut walk, hide)?;
         let mut count = 0u64;
         for oid in walk {
