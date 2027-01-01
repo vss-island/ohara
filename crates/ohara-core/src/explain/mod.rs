@@ -221,9 +221,10 @@ pub async fn explain_change_with_fallback(
         other => other,
     });
     let k = query.k.clamp(1, K_MAX) as usize;
+    let cut_by_k = hits.len() > k;
     hits.truncate(k);
     let mut limitation = hydrated.limitation;
-    if hydrated.commits_total > k {
+    if cut_by_k {
         let note = format!(
             "showing the newest {} of {} commits; older ones, which may include \
              where lines originated, are omitted (raise k, max {K_MAX}, or narrow the range)",
