@@ -60,6 +60,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `registry-v2.json`; `ohara daemon list` and `status` show each daemon's
   home. Daemons started by an earlier build are not reused and exit when
   idle.
+- **`explain_change` and `ohara explain` no longer credit uncommitted lines
+  to old commits.** Line numbers now refer to the working-tree file; lines
+  that are not committed are listed in `uncommitted_lines` and lower
+  `blame_coverage`.
+- **Shallow clones no longer report their oldest commit as the exact
+  origin** of older lines: those hits are `INFERRED` and `limitation` says
+  to run `git fetch --unshallow`. Explain also works in linked worktrees of
+  shallow clones, where it failed, and so does counting unindexed commits
+  there (`ohara status`, MCP `_meta.index_status`).
+- **Truncation to `k` is reported**, with the number of commits found in
+  `commits_total`.
+- **The daemon no longer answers with another line range's blame.** Its
+  blame cache ignored the requested lines.
 - **The daemon stops cleanly on SIGTERM and Ctrl-C.** It gives requests in
   flight up to 5 seconds, finishes any running index or prune job, then
   removes its socket, pid and readiness files. A second signal exits at once.

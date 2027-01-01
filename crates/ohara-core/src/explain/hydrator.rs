@@ -20,11 +20,13 @@ pub struct HydratedBlame {
     /// to newest-first happens in the orchestrator after hydration so
     /// the orchestrator controls the `k` cap logic).
     pub hits: Vec<ExplainHit>,
-    /// Fraction of blame-attributed lines that resolved to an indexed
-    /// commit. 1.0 means full attribution; <1.0 means some SHAs were
-    /// absent from the index.
+    /// Fraction of queried lines that resolved to a commit.
     pub coverage: f32,
-    /// Set when any lines were missed (file not found, unindexed SHAs).
+    /// Distinct commits blame found, resolvable or not.
+    pub commits_total: usize,
+    /// Uncommitted lines as inclusive ranges.
+    pub uncommitted_lines: Vec<(u32, u32)>,
+    /// Set when lines were missed or their origin is uncertain.
     pub limitation: Option<String>,
     /// Set when the related-commit enrichment was constrained.
     pub enrichment_limitation: Option<String>,
@@ -43,7 +45,7 @@ pub struct HydratedBlame {
 /// one is supplied.
 pub struct HydrateInputs<'a> {
     pub storage: &'a dyn StorageExplain,
-    pub blame_ranges: Vec<super::BlameRange>,
+    pub blame: super::Blame,
     pub query: &'a super::ExplainQuery,
     pub repo_id: &'a RepoId,
     /// Resolves blame SHAs that storage does not hold. `None` keeps the
@@ -51,67 +53,34 @@ pub struct HydrateInputs<'a> {
     pub git_fallback: Option<&'a dyn super::CommitLookup>,
 }
 
-/// Hydrate a pre-computed `Vec<BlameRange>` into `HydratedBlame`.
-///
-/// Deliberately does NOT call `BlameSource::blame_range` — callers
-/// (the orchestrator or the engine's cache path) supply ranges that
-/// were already computed. This is the seam that makes the BlameCache
-/// wiring in Phase E possible: cached ranges bypass the blamer and go
-/// straight here.
+/// Hydrate a pre-computed [`super::Blame`] into `HydratedBlame`.
 ///
 /// Uses `Storage::get_commits_by_sha` (Task B.1) to resolve all SHAs
 /// in a single batched storage call.
-///
-/// # Coupling notice
-///
-/// This function is `pub` — not `pub(crate)` — because it is called from
-/// two distinct sites that cannot share a crate-internal boundary:
-///
-/// 1. **`ohara-core::explain` orchestrator** (cache-miss path) — drives the
-///    full `blame_range` → `hydrate_blame_results` → `ExplainHit` flow.
-/// 2. **`ohara-engine::RetrievalEngine::explain_change`** (cache-hit path) —
-///    retrieves already-computed `BlameRange`s from `BlameCache` and calls
-///    this function directly, skipping the blamer entirely.
-///
-/// Inputs are grouped into [`HydrateInputs`] so additions to the surface
-/// only break call sites that care about the new field — adding a default
-/// no longer requires touching every call site.
-///
-/// Consumers outside `ohara-core` and `ohara-engine` MUST NOT depend on this
-/// function — its stability is not guaranteed across releases.
 pub async fn hydrate_blame_results(input: HydrateInputs<'_>) -> Result<HydratedBlame> {
     let HydrateInputs {
         storage,
-        blame_ranges,
+        blame,
         query,
         repo_id,
         git_fallback,
     } = input;
-    // Derive the clamped range and line attribution totals from the blame
-    // output — mirrors the existing logic in `explain_change`.
-    let (clamped_start, clamped_end, lines_attributed_total) = if blame_ranges.is_empty() {
-        (query.line_start, query.line_end, 0u32)
-    } else {
-        let mut min_line = u32::MAX;
-        let mut max_line = 0u32;
-        let mut total = 0u32;
-        for r in &blame_ranges {
-            for &l in &r.lines {
-                if l < min_line {
-                    min_line = l;
-                }
-                if l > max_line {
-                    max_line = l;
-                }
-                total += 1;
-            }
-        }
-        if min_line == u32::MAX {
-            (query.line_start, query.line_end, 0)
-        } else {
-            (min_line, max_line, total)
-        }
+    let super::Blame {
+        ranges: blame_ranges,
+        uncommitted_lines,
+    } = blame;
+    // Derive the clamped range and line totals from the blame output.
+    let queried = || {
+        blame_ranges
+            .iter()
+            .flat_map(|r| &r.lines)
+            .chain(&uncommitted_lines)
     };
+    let lines_total = queried().count() as u32;
+    let clamped_start = queried().min().copied().unwrap_or(query.line_start);
+    let clamped_end = queried().max().copied().unwrap_or(query.line_end);
+    let commits_total = blame_ranges.len();
+    let shallow_note = shallow_note(&blame_ranges);
 
     // Batch-resolve all unique SHAs in one storage round-trip.
     let shas: Vec<String> = blame_ranges.iter().map(|r| r.commit_sha.clone()).collect();
@@ -123,6 +92,11 @@ pub async fn hydrate_blame_results(input: HydrateInputs<'_>) -> Result<HydratedB
     let mut lines_attributed_indexed: u32 = 0;
 
     for r in blame_ranges {
+        let provenance = if r.shallow_boundary {
+            Provenance::Inferred
+        } else {
+            Provenance::Exact
+        };
         match commit_map.get(&r.commit_sha) {
             Some(cm) => {
                 lines_attributed_indexed += r.lines.len() as u32;
@@ -151,7 +125,7 @@ pub async fn hydrate_blame_results(input: HydrateInputs<'_>) -> Result<HydratedB
                     file_path: query.file.clone(),
                     diff_excerpt: excerpt,
                     diff_truncated: truncated,
-                    provenance: Provenance::Exact,
+                    provenance,
                 });
             }
             None => {
@@ -180,24 +154,33 @@ pub async fn hydrate_blame_results(input: HydrateInputs<'_>) -> Result<HydratedB
                     file_path: query.file.clone(),
                     diff_excerpt: String::new(),
                     diff_truncated: false,
-                    provenance: Provenance::Exact,
+                    provenance,
                 });
             }
         }
     }
 
-    let coverage = if lines_attributed_total == 0 {
+    let coverage = if lines_total == 0 {
         0.0
     } else {
-        lines_attributed_indexed as f32 / lines_attributed_total as f32
+        lines_attributed_indexed as f32 / lines_total as f32
     };
-    let limitation = build_limitation(
-        lines_attributed_total,
-        &skipped_shas,
-        &fallback_shas,
-        clamped_start,
-        clamped_end,
-    );
+    let uncommitted = line_ranges(&uncommitted_lines);
+    let notes: Vec<String> = [
+        uncommitted_note(uncommitted_lines.len(), &uncommitted),
+        shallow_note,
+        build_limitation(
+            lines_total,
+            &skipped_shas,
+            &fallback_shas,
+            clamped_start,
+            clamped_end,
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let limitation = (!notes.is_empty()).then(|| notes.join("; "));
 
     let (related_commits, enrichment_limitation) = if !query.include_related {
         (Vec::new(), None)
@@ -213,6 +196,8 @@ pub async fn hydrate_blame_results(input: HydrateInputs<'_>) -> Result<HydratedB
     Ok(HydratedBlame {
         hits,
         coverage,
+        commits_total,
+        uncommitted_lines: uncommitted,
         limitation,
         enrichment_limitation,
         related_commits,
@@ -248,7 +233,7 @@ pub(crate) fn build_limitation(
     if total == 0 {
         return Some(
             "blame returned no attributable lines \
-             (file missing in HEAD or empty range)"
+             (file missing from the working tree, or empty range)"
                 .into(),
         );
     }
@@ -280,6 +265,56 @@ pub(crate) fn build_limitation(
         return None;
     }
     Some(parts.join("; "))
+}
+
+/// Collapse sorted line numbers into inclusive `(first, last)` ranges.
+fn line_ranges(lines: &[u32]) -> Vec<(u32, u32)> {
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for &line in lines {
+        match ranges.last_mut() {
+            Some((_, last)) if *last + 1 == line => *last = line,
+            _ => ranges.push((line, line)),
+        }
+    }
+    ranges
+}
+
+fn uncommitted_note(count: usize, ranges: &[(u32, u32)]) -> Option<String> {
+    if count == 0 {
+        return None;
+    }
+    let mut shown: Vec<String> = ranges
+        .iter()
+        .take(3)
+        .map(|&(first, last)| match first == last {
+            true => first.to_string(),
+            false => format!("{first}-{last}"),
+        })
+        .collect();
+    if ranges.len() > shown.len() {
+        shown.push("...".into());
+    }
+    Some(format!(
+        "{count} line(s) are uncommitted and attributed to no commit (lines {})",
+        shown.join(", "),
+    ))
+}
+
+fn shallow_note(ranges: &[super::BlameRange]) -> Option<String> {
+    let boundary = ranges.iter().filter(|r| r.shallow_boundary);
+    let lines: usize = boundary.clone().map(|r| r.lines.len()).sum();
+    if lines == 0 {
+        return None;
+    }
+    let short: Vec<&str> = boundary
+        .take(3)
+        .map(|r| &r.commit_sha[..r.commit_sha.len().min(7)])
+        .collect();
+    Some(format!(
+        "shallow clone: {lines} line(s) stop at its oldest commit(s) ({}) and may be \
+         older, so they are INFERRED, not EXACT; run `git fetch --unshallow`",
+        short.join(", "),
+    ))
 }
 
 /// Plan 12 Task 3.2 logic, now living in `hydrator.rs`.
@@ -408,10 +443,12 @@ mod tests {
             BlameRange {
                 commit_sha: "sha1".into(),
                 lines: vec![1, 2],
+                shallow_boundary: false,
             },
             BlameRange {
                 commit_sha: "sha2".into(),
                 lines: vec![3, 4],
+                shallow_boundary: false,
             },
         ];
         let query = ExplainQuery {
@@ -425,7 +462,10 @@ mod tests {
         let repo_id = RepoId::from_parts("aaa", "/r");
         let h = hydrate_blame_results(HydrateInputs {
             storage: &storage,
-            blame_ranges: ranges,
+            blame: crate::explain::Blame {
+                ranges,
+                uncommitted_lines: Vec::new(),
+            },
             query: &query,
             repo_id: &repo_id,
             git_fallback: None,
@@ -453,10 +493,12 @@ mod tests {
             BlameRange {
                 commit_sha: "known".into(),
                 lines: vec![1, 2],
+                shallow_boundary: false,
             },
             BlameRange {
                 commit_sha: "unknown".into(),
                 lines: vec![3, 4],
+                shallow_boundary: false,
             },
         ];
         let query = ExplainQuery {
@@ -470,7 +512,10 @@ mod tests {
         let repo_id = RepoId::from_parts("aaa", "/r");
         let h = hydrate_blame_results(HydrateInputs {
             storage: &storage,
-            blame_ranges: ranges,
+            blame: crate::explain::Blame {
+                ranges,
+                uncommitted_lines: Vec::new(),
+            },
             query: &query,
             repo_id: &repo_id,
             git_fallback: None,
