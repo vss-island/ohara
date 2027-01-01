@@ -8,9 +8,16 @@ attached to every GitHub release.
 
 | OS | Architectures |
 |----|---------------|
-| macOS | Apple silicon (`aarch64-apple-darwin`), Intel (`x86_64-apple-darwin`) |
+| macOS | Apple silicon (`aarch64-apple-darwin`) |
 | Linux | `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu` |
 | Windows | not supported — use [WSL](https://learn.microsoft.com/en-us/windows/wsl/) |
+
+The Linux binaries need glibc 2.39 or newer (Ubuntu 24.04, Debian 13,
+Fedora 40 or later).
+
+There is no Intel macOS binary. A source build there needs an ONNX Runtime
+of your own, because `ort` ships no prebuilt one for that target: see
+[ort's linking guide](https://ort.pyke.io/setup/linking).
 
 ## One-shot installer
 
@@ -41,8 +48,8 @@ If you'd rather not pipe a script:
 
 ## Build from source
 
-You need Rust 1.85 or newer (see `rust-toolchain.toml`). From a clone
-of the repo:
+You need Rust 1.92 or newer (`rust-toolchain.toml` selects the current
+stable). From a clone of the repo:
 
 ```sh
 cargo build --release --workspace

@@ -1,0 +1,59 @@
+# Model-backed end-to-end tests: index a repository, then query it.
+#
+# Called by ci.yml (pull requests, main) and by release.yml through
+# cargo-dist's `local-artifacts-jobs`, where a failure stops the release
+# from being published. Which tests run is decided by the `e2e` profile in
+# .config/nextest.toml.
+#
+# Needs no secrets, so it works for pull requests from forks.
+
+name: e2e
+
+on:
+  workflow_call:
+    inputs:
+      # cargo-dist passes its plan to every custom job. Unused here.
+      plan:
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  model-backed:
+    name: model-backed tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      FASTEMBED_CACHE_DIR: ${{ github.workspace }}/.fastembed_cache
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain (stable)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: e2e
+
+      - name: Model cache
+        uses: actions/cache@v4
+        with:
+          path: .fastembed_cache
+          key: e2e-models-${{ runner.os }}-${{ hashFiles('crates/ohara-embed/src/fastembed.rs') }}
+
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: cargo nextest (e2e)
+        run: >-
+          cargo nextest run --profile e2e --run-ignored only
+          -p ohara-cli -p ohara-engine -p ohara-embed
