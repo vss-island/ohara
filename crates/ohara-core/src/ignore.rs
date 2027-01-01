@@ -32,12 +32,57 @@ pub const BUILT_IN_DEFAULTS: &[&str] = &[
     // Misc generated artifacts.
     "*.min.js",
     "*.min.css",
+    // Files that hold secrets. Templates of env files stay searchable.
+    ".env",
+    ".env.*",
+    "*.env",
+    "!.env.example",
+    "!.env.sample",
+    "!.env.template",
+    "!.env.*.example",
+    "!.env.*.sample",
+    "!.env.*.template",
+    "!example.env",
+    "!sample.env",
+    "!template.env",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.ppk",
+    "*.jks",
+    "*.keystore",
+    "*.kdbx",
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    ".netrc",
+    "_netrc",
+    ".pgpass",
+    ".htpasswd",
+    ".git-credentials",
+    ".aws/credentials",
 ];
 
-/// Matcher contract used by the indexer and `ohara plan`.
+/// Matcher contract used by the indexer, queries and `ohara plan`.
 pub trait IgnoreFilter: Send + Sync {
     /// Returns `true` when `path` (repo-relative) is excluded from indexing.
     fn is_ignored(&self, path: &str) -> bool;
+
+    /// Like [`Self::is_ignored`], but also excludes a rename or copy whose
+    /// source is ignored: its diff carries that file's content.
+    fn is_hunk_ignored(&self, path: &str, diff_text: &str) -> bool {
+        let source_ignored = diff_text
+            .lines()
+            .take_while(|line| !line.starts_with("@@"))
+            .filter_map(|line| {
+                line.strip_prefix("rename from ")
+                    .or_else(|| line.strip_prefix("copy from "))
+            })
+            .any(|source| self.is_ignored(source.trim_matches('"')));
+        source_ignored || self.is_ignored(path)
+    }
 }
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -97,7 +142,9 @@ impl IgnoreFilter for LayeredIgnore {
         // User `.oharaignore` wins over earlier layers (so `!negate` works).
         // Any matcher's `Whitelist` (i.e., `!pattern`) short-circuits to
         // "not ignored"; any `Ignore` to "ignored". `None` falls through.
-        let p = Path::new(path);
+        // The matcher panics on rooted paths, and `explain_change` takes
+        // its path from the caller.
+        let p = Path::new(path.trim_start_matches('/'));
         for layer in [&self.user, &self.gitattributes, &self.builtins] {
             let m = layer.matched_path_or_any_parents(p, false);
             if m.is_whitelist() {
@@ -238,6 +285,47 @@ mod tests {
         let f = LayeredIgnore::builtins_only();
         assert!(!f.is_ignored("src/main.rs"));
         assert!(!f.is_ignored("crates/ohara-core/src/lib.rs"));
+    }
+
+    #[test]
+    fn builtins_ignore_secret_files_but_not_env_templates() {
+        let f = LayeredIgnore::builtins_only();
+        for path in [
+            ".env",
+            "app/.env.production",
+            "prod.env",
+            "certs/server.pem",
+            "tls.key",
+            "a.p12",
+            "a.pfx",
+            ".ssh/id_rsa",
+            "id_ed25519",
+            ".netrc",
+            ".pgpass",
+            "/.env",
+        ] {
+            assert!(f.is_ignored(path), "{path}");
+        }
+        for path in [
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            "src/env.rs",
+            "id_rsa.pub",
+            "src/key.rs",
+        ] {
+            assert!(!f.is_ignored(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn hunks_renamed_from_a_secret_file_are_ignored() {
+        let f = LayeredIgnore::builtins_only();
+        let diff = "diff --git a/.env b/notes.txt\nrename from .env\nrename to notes.txt\n";
+        assert!(f.is_hunk_ignored("notes.txt", diff));
+        assert!(!f.is_hunk_ignored("notes.txt", "@@ -1 +1 @@\n+rename from .env\n"));
+        let allowed = LayeredIgnore::from_strings(BUILT_IN_DEFAULTS, "", "!.env\n");
+        assert!(!allowed.is_hunk_ignored("notes.txt", diff));
     }
 
     #[test]

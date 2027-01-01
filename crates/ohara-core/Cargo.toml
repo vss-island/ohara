@@ -23,6 +23,7 @@ git2.workspace = true
 tokio = { version = "1", features = ["macros", "rt", "sync"] }
 futures.workspace = true
 ignore = { workspace = true }
+regex.workspace = true
 ulid.workspace = true
 num_cpus.workspace = true
 

@@ -12,6 +12,7 @@
 
 pub mod hydrator;
 
+use crate::ignore::{IgnoreFilter, LayeredIgnore};
 use crate::perf_trace::timed_phase;
 use crate::storage::StorageExplain;
 use crate::types::{CommitMeta, Provenance, RepoId};
@@ -170,16 +171,19 @@ pub async fn explain_change(
     repo_id: &RepoId,
     query: &ExplainQuery,
 ) -> Result<(Vec<ExplainHit>, ExplainMeta)> {
-    explain_change_with_fallback(storage, blamer, None, repo_id, query).await
+    let ignore = LayeredIgnore::builtins_only();
+    explain_change_with_fallback(storage, blamer, None, &ignore, repo_id, query).await
 }
 
 /// [`explain_change`] with a git metadata fallback for blamed commits the
 /// index does not hold yet, matching what the engine (daemon) path does.
-/// Standalone callers pass their blamer (it implements [`CommitLookup`]).
+/// Standalone callers pass their blamer (it implements [`CommitLookup`]) and
+/// the repo's `ignore` filter.
 pub async fn explain_change_with_fallback(
     storage: &dyn StorageExplain,
     blamer: &dyn BlameSource,
     git_fallback: Option<&dyn CommitLookup>,
+    ignore: &dyn IgnoreFilter,
     repo_id: &RepoId,
     query: &ExplainQuery,
 ) -> Result<(Vec<ExplainHit>, ExplainMeta)> {
@@ -197,6 +201,7 @@ pub async fn explain_change_with_fallback(
             query,
             repo_id,
             git_fallback,
+            ignore,
         }),
     )
     .await?;

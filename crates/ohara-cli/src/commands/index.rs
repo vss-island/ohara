@@ -397,7 +397,7 @@ pub async fn run(args: Args, no_daemon: bool) -> Result<IndexerReport> {
         .with_atomic_symbol_extractor(Arc::new(ohara_parse::TreeSitterAtomicExtractor))
         // Plan 26: load `.oharaignore` / `.gitattributes` from the repo
         // root so the indexer respects the ignore filter automatically.
-        .with_repo_root(canonical.clone())
+        .with_repo_root(id.worktree_path.clone())
         .with_tip_context(ohara_core::TipContext {
             tips: storage.clone(),
             visibility: Arc::new(ohara_git::GitVisibility::open(&canonical)?),

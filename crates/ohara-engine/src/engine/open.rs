@@ -6,6 +6,7 @@ use super::RetrievalEngine;
 use crate::error::EngineError;
 use crate::handle::{RepoHandle, RepoStore};
 use ohara_core::types::RepoId;
+use ohara_core::LayeredIgnore;
 use ohara_git::RepoIdentity;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -16,6 +17,12 @@ use std::sync::Arc;
 fn resolve_identity(repo_path: &Path) -> crate::Result<RepoIdentity> {
     RepoIdentity::resolve(repo_path)
         .map_err(|e| EngineError::Git(format!("resolve repo identity: {e}")))
+}
+
+/// The worktree's ignore rules, read on every request so that an edited
+/// `.oharaignore` applies at once.
+pub(super) fn load_ignore(root: &Path) -> crate::Result<LayeredIgnore> {
+    LayeredIgnore::load(root).map_err(|e| EngineError::Internal(format!("load ignore rules: {e}")))
 }
 
 /// Opens racing `invalidate_repo` retry this often before returning an

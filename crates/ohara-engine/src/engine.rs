@@ -332,6 +332,7 @@ impl RetrievalEngine {
         query: ExplainQuery,
     ) -> crate::Result<ExplainResult> {
         let handle = self.open_repo(repo_path).await?;
+        let ignore = open::load_ignore(&handle.repo_path)?;
         let content_hash_opt = head_blame_key(&handle.repo_path, &query.file);
 
         // Cache hit path — skip Blamer entirely.
@@ -350,6 +351,7 @@ impl RetrievalEngine {
                         query: &query,
                         repo_id: &handle.repo_id,
                         git_fallback: Some(handle.blamer.as_ref()),
+                        ignore: &ignore,
                     },
                 )
                 .await
@@ -383,6 +385,7 @@ impl RetrievalEngine {
                 query: &query,
                 repo_id: &handle.repo_id,
                 git_fallback: Some(handle.blamer.as_ref()),
+                ignore: &ignore,
             },
         )
         .await

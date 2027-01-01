@@ -54,11 +54,12 @@ impl RetrievalEngine {
         query: &PatternQuery,
         now_unix: i64,
     ) -> crate::Result<Vec<PatternHit>> {
+        let ignore = super::open::load_ignore(&handle.repo_path)?;
         if self.visibility_bypass.load(Ordering::Relaxed) {
             let (hits, _profile) = handle
                 .store
                 .retriever
-                .find_pattern_scoped(&handle.repo_id, query, now_unix, None)
+                .find_pattern_scoped(&handle.repo_id, query, now_unix, None, Some(&ignore))
                 .await
                 .map_err(EngineError::from)?;
             return Ok(hits);
@@ -88,7 +89,7 @@ impl RetrievalEngine {
         let (hits, _profile) = handle
             .store
             .retriever
-            .find_pattern_scoped(&handle.repo_id, query, now_unix, scope)
+            .find_pattern_scoped(&handle.repo_id, query, now_unix, scope, Some(&ignore))
             .await
             .map_err(EngineError::from)?;
         Ok(hits)

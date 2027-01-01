@@ -2455,6 +2455,7 @@ dependencies = [
  "ignore",
  "num_cpus",
  "proptest",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

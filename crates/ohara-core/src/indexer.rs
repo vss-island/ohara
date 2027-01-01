@@ -302,12 +302,15 @@ impl Indexer {
                 .with_walk_from(ctx.head.clone());
         }
         // Plan 26: when repo_root is set, build a LayeredIgnore filter
-        // and thread it to the Coordinator. Best-effort load — a missing
+        // for the Coordinator and the HEAD-symbol snapshot. Best-effort load — a missing
         // `.oharaignore` is fine (LayeredIgnore::load treats ENOENT as
         // empty).
-        if let Some(root) = self.repo_root.as_ref() {
-            let filter = crate::ignore::LayeredIgnore::load(root)?;
-            coordinator = coordinator.with_ignore_filter(std::sync::Arc::new(filter));
+        let ignore = match self.repo_root.as_ref() {
+            Some(root) => Some(Arc::new(crate::ignore::LayeredIgnore::load(root)?)),
+            None => None,
+        };
+        if let Some(filter) = ignore.clone() {
+            coordinator = coordinator.with_ignore_filter(filter);
         }
 
         let result = coordinator
@@ -343,10 +346,14 @@ impl Indexer {
             Some(ctx) => ctx.owns_head_symbols(repo_id).await?,
             None => true,
         };
-        let symbols = match owns_head_symbols {
+        let mut symbols = match owns_head_symbols {
             true => symbol_source.extract_head_symbols().await?,
             false => Vec::new(),
         };
+        if let Some(filter) = ignore.as_deref() {
+            use crate::IgnoreFilter;
+            symbols.retain(|symbol| !filter.is_ignored(&symbol.file_path));
+        }
         match (owns_head_symbols, self.tip_context.as_ref()) {
             (false, _) => {}
             (true, Some(ctx)) => {

@@ -17,6 +17,7 @@ pub mod paths;
 pub mod perf_trace;
 pub mod query;
 pub mod query_understanding;
+pub mod redact;
 pub mod retriever;
 pub mod storage;
 pub mod task;
@@ -42,6 +43,7 @@ pub use indexer::{
     TipContext, MAX_ATTRIBUTABLE_SOURCE_BYTES,
 };
 pub use query::*;
+pub use redact::redact;
 pub use retriever::{RankingWeights, Retriever};
 pub use storage::{
     CommitRecord, EmbedCacheStats, HunkHit, HunkId, HunkRecord, Storage, StorageCache,

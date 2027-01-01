@@ -25,6 +25,7 @@ use crate::diff_text::{truncate_diff, DIFF_EXCERPT_MAX_LINES};
 use crate::embed::RerankProvider;
 use crate::perf_trace::timed_phase;
 use crate::query::{PatternHit, PatternQuery};
+use crate::redact::{redact, redact_owned};
 use crate::storage::HunkId;
 use crate::types::Provenance;
 use chrono::{DateTime, Utc};
@@ -103,19 +104,22 @@ impl Retriever {
         Vec<PatternHit>,
         crate::query_understanding::RetrievalProfile,
     )> {
-        self.find_pattern_scoped(repo_id, query, now_unix, None)
+        self.find_pattern_scoped(repo_id, query, now_unix, None, None)
             .await
     }
 
     /// Same as [`Self::find_pattern_with_profile`], but when `visibility`
     /// is `Some` only commits reachable from the scope's HEAD can be
-    /// returned (used by per-worktree queries over a shared index).
+    /// returned (used by per-worktree queries over a shared index). When
+    /// `ignore` is `Some`, hunks of ignored paths are dropped, even ones an
+    /// older index still holds. Returned text is always redacted.
     pub async fn find_pattern_scoped(
         &self,
         repo_id: &crate::types::RepoId,
         query: &PatternQuery,
         now_unix: i64,
         visibility: Option<crate::visibility::VisibilityScope<'_>>,
+        ignore: Option<&dyn crate::IgnoreFilter>,
     ) -> crate::Result<(
         Vec<PatternHit>,
         crate::query_understanding::RetrievalProfile,
@@ -171,6 +175,7 @@ impl Retriever {
                 final_k,
                 now_unix,
                 visibility,
+                ignore,
             },
         )
         .await?;
@@ -214,12 +219,13 @@ impl Retriever {
                 let date = DateTime::<Utc>::from_timestamp(h.commit.ts, 0)
                     .map(|d| d.to_rfc3339())
                     .unwrap_or_default();
-                let (excerpt, truncated) = truncate_diff(&h.hunk.diff_text, DIFF_EXCERPT_MAX_LINES);
+                let (excerpt, truncated) =
+                    truncate_diff(&redact(&h.hunk.diff_text), DIFF_EXCERPT_MAX_LINES);
                 let related_head_symbols =
                     symbols_by_hunk.get(&h.hunk_id).cloned().unwrap_or_default();
                 PatternHit {
                     commit_sha: h.commit.commit_sha,
-                    commit_message: h.commit.message,
+                    commit_message: redact_owned(h.commit.message),
                     commit_author: h.commit.author,
                     commit_date: date,
                     file_path: h.hunk.file_path,
