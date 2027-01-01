@@ -179,3 +179,45 @@ fn handles_large_minified_lines() {
         redact(&text);
     }
 }
+
+#[test]
+fn removes_url_passwords_that_start_percent_encoded() {
+    let out = redact("postgres://user:%40hunter2@db.local/app");
+    assert_eq!(out, "postgres://user:[REDACTED]@db.local/app");
+    let slots = "postgres://%s:%s@host/db postgres://%(user)s:%(password)s@host/db";
+    assert_eq!(redact(slots), slots);
+}
+
+#[test]
+fn removes_every_key_escaped_onto_one_line() {
+    let begin = fake(&["-----BEGIN ", "PRIVATE KEY-----"]);
+    let end = fake(&["-----END ", "PRIVATE KEY-----"]);
+    let line = format!(
+        "[\"{begin}\\nMIIEfirstfakefakefake\\n{end}\",\"{begin}\\nMIIEsecondfakefakefake\\n{end}\"]"
+    );
+    assert_removed(&line, "MIIEfirstfake");
+    assert_removed(&line, "MIIEsecondfake");
+}
+
+/// A diff can touch a key in several places, and git repeats key lines in
+/// the hunk headers.
+#[test]
+fn removes_key_material_from_every_hunk_of_a_key() {
+    let begin = fake(&["-----BEGIN RSA ", "PRIVATE KEY-----"]);
+    let end = fake(&["-----END RSA ", "PRIVATE KEY-----"]);
+    let middle = "@@ -9 +9 @@ headerFakeOne\n-middleFakeOld\n+middleFakeNew\n";
+    let first = format!("@@ -1,2 +1,2 @@\n {begin}\n-firstFake\n");
+    let last = format!("@@ -20,2 +20,2 @@ headerFakeTwo\n lastFake\n {end}\n fn main() {{}}\n");
+    for diff in [
+        format!("{first}{middle}{last}"),
+        format!("{first}{middle}"),
+        format!("{middle}{last}"),
+    ] {
+        let out = redact(&diff);
+        assert!(!out.contains("Fake"), "{out}");
+        assert_eq!(redact(&out), out, "not idempotent");
+        assert_eq!(out.lines().count(), diff.lines().count());
+        assert!(out.contains("@@ -9 +9 @@"), "{out}");
+    }
+    assert!(redact(&last).contains("fn main() {}"));
+}

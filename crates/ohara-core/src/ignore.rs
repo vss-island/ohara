@@ -80,12 +80,52 @@ pub trait IgnoreFilter: Send + Sync {
                 line.strip_prefix("rename from ")
                     .or_else(|| line.strip_prefix("copy from "))
             })
-            .any(|source| self.is_ignored(source.trim_matches('"')));
+            .any(|source| self.is_ignored(&unquote(source)));
         source_ignored || self.is_ignored(path)
     }
 }
 
+/// The path behind git's C-style quoting, which it uses for names that are
+/// not plain ASCII: `"\303\251.txt"` is `é.txt`.
+fn unquote(path: &str) -> Cow<'_, str> {
+    let quoted = path.strip_prefix('"').and_then(|p| p.strip_suffix('"'));
+    let Some(quoted) = quoted else {
+        return Cow::Borrowed(path);
+    };
+    let mut bytes = Vec::with_capacity(quoted.len());
+    let mut rest = quoted.as_bytes();
+    while let [first, tail @ ..] = rest {
+        rest = tail;
+        if *first != b'\\' {
+            bytes.push(*first);
+            continue;
+        }
+        match rest {
+            [a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', tail @ ..] => {
+                bytes.push((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'));
+                rest = tail;
+            }
+            [escape, tail @ ..] => {
+                bytes.push(match escape {
+                    b'a' => 0x07,
+                    b'b' => 0x08,
+                    b't' => b'\t',
+                    b'n' => b'\n',
+                    b'v' => 0x0b,
+                    b'f' => 0x0c,
+                    b'r' => b'\r',
+                    other => *other,
+                });
+                rest = tail;
+            }
+            [] => {}
+        }
+    }
+    Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use std::borrow::Cow;
 use std::path::Path;
 
 /// Layered filter: built-ins, `.gitattributes`, user `.oharaignore`.
@@ -325,6 +365,10 @@ mod tests {
         let diff = "diff --git a/.env b/notes.txt\nrename from .env\nrename to notes.txt\n";
         assert!(f.is_hunk_ignored("notes.txt", diff));
         assert!(!f.is_hunk_ignored("notes.txt", "@@ -1 +1 @@\n+rename from .env\n"));
+        // Git quotes and escapes names that are not plain ASCII.
+        let by_name = LayeredIgnore::from_strings(&[], "", "秘密/\n");
+        let quoted = r#"rename from "\347\247\230\345\257\206/data.txt""#;
+        assert!(by_name.is_hunk_ignored("notes.txt", quoted));
         let allowed = LayeredIgnore::from_strings(BUILT_IN_DEFAULTS, "", "!.env\n");
         assert!(!allowed.is_hunk_ignored("notes.txt", diff));
     }

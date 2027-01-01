@@ -99,7 +99,9 @@ static INLINE_KEY: LazyLock<Regex> = LazyLock::new(|| pattern(r"^(?:\\[rn]|[A-Za
 pub fn redact(text: &str) -> Cow<'_, str> {
     let mut out = redact_key_blocks(text);
     out = replace(out, &TOKENS, |_, _| true);
-    out = replace(out, &URL_PASSWORD, |_, value| !is_placeholder(value));
+    out = replace(out, &URL_PASSWORD, |_, value| {
+        is_percent_encoded(value) || !is_placeholder(value)
+    });
     out = replace(out, &BEARER, |_, value| has_letter_and_digit(value));
     out = replace(out, &QUOTED, |captures, value| {
         is_quoted_secret(&captures["k"], value)
@@ -175,6 +177,11 @@ fn is_placeholder(value: &str) -> bool {
             .all(|b| matches!(b, b'x' | b'X' | b'*' | b'.'))
 }
 
+/// Whether a URL part starts with an escape such as `%40`, not a `%s` slot.
+fn is_percent_encoded(value: &str) -> bool {
+    matches!(value.as_bytes(), [b'%', a, b, ..] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit())
+}
+
 /// A word such as `auth_token`, `X-Api-Key` or `CLIENT_SECRET_0` that names
 /// a secret rather than being one.
 fn is_secret_name(value: &str) -> bool {
@@ -220,14 +227,10 @@ fn redact_key_blocks(text: &str) -> Cow<'_, str> {
     let mut lines: Vec<String> = Vec::new();
     let mut in_key = false;
     for line in text.split_inclusive('\n') {
-        if let Some(begin) = BEGIN_KEY.find(line) {
-            let (head, rest) = line.split_at(begin.end());
-            let rest = match INLINE_KEY.find(rest) {
-                Some(body) if body.len() >= 16 => format!("{MARK}{}", &rest[body.end()..]),
-                _ => rest.to_string(),
-            };
-            in_key = !END_KEY.is_match(&rest);
-            lines.push(format!("{head}{rest}"));
+        if BEGIN_KEY.is_match(line) {
+            let (redacted, open) = redact_inline_keys(line);
+            in_key = open;
+            lines.push(redacted);
         } else if END_KEY.is_match(line) {
             if !in_key {
                 redact_tail(&mut lines);
@@ -235,8 +238,8 @@ fn redact_key_blocks(text: &str) -> Cow<'_, str> {
             in_key = false;
             lines.push(line.to_string());
         } else if in_key {
-            match key_body(line) {
-                Some(body) => lines.push(mask(line, body)),
+            match redact_key_line(line) {
+                Some(redacted) => lines.push(redacted),
                 None => {
                     in_key = is_armor_line(line);
                     lines.push(line.to_string());
@@ -249,12 +252,46 @@ fn redact_key_blocks(text: &str) -> Cow<'_, str> {
     Cow::Owned(lines.concat())
 }
 
+/// Redact the keys on a line holding BEGIN markers. Also returns whether the
+/// last one continues on the next line.
+fn redact_inline_keys(line: &str) -> (String, bool) {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(begin) = BEGIN_KEY.find(rest) {
+        out.push_str(&rest[..begin.end()]);
+        rest = &rest[begin.end()..];
+        if let Some(body) = INLINE_KEY.find(rest).filter(|body| body.len() >= 16) {
+            out.push_str(MARK);
+            rest = &rest[body.end()..];
+        }
+    }
+    out.push_str(rest);
+    (out, !END_KEY.is_match(rest))
+}
+
 /// Redact the key lines preceding an END marker that had no BEGIN.
 fn redact_tail(lines: &mut [String]) {
     for line in lines.iter_mut().rev() {
-        let Some(body) = key_body(line) else { break };
-        *line = mask(line, body);
+        let Some(redacted) = redact_key_line(line) else {
+            break;
+        };
+        *line = redacted;
     }
+}
+
+/// `line` without its key material, or `None` if it is not part of a key. A
+/// hunk header is: the key goes on in the next hunk, and git may repeat a
+/// line of it after the `@@`.
+fn redact_key_line(line: &str) -> Option<String> {
+    if let Some(body) = key_body(line) {
+        return Some(mask(line, body));
+    }
+    let (_, context) = line.strip_prefix("@@ ")?.split_once("@@")?;
+    let start = line.len() - context.len();
+    Some(match key_body(context) {
+        Some(body) => mask(line, start + body.start..start + body.end),
+        None => line.to_string(),
+    })
 }
 
 fn mask(line: &str, body: Range<usize>) -> String {
