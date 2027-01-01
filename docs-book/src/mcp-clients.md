@@ -124,7 +124,8 @@ Any client that follows the MCP spec accepts the standard JSON shape
 at the top of this page. If your client supports per-server `env`
 overrides, the main env var ohara reads is `OHARA_HOME` (the index
 location, defaults to `~/.ohara`). Each `OHARA_HOME` gets its own shared
-daemon, so servers with different values never see each other's indexes.
+daemon, so servers using different directories never see each other's
+indexes.
 
 ## Per-repo wiring (recommended for teams)
 

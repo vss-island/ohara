@@ -68,5 +68,6 @@ ohara query --query "auth middleware" --no-rerank
   instead of the default cross-encoder. Applies to every path that reranks
   (`ohara query`, the `ohara serve` daemon, and `ohara-mcp`). The default is
   unchanged — flipping it is gated on a recall eval. Unset or any other value
-  keeps full precision. A daemon keeps the value it was started with, so
-  run `ohara daemon stop` after changing it.
+  keeps full precision. A daemon keeps the value it was started with, and an
+  MCP server starts one with its own value. After changing it, restart your
+  MCP servers with the new value, then run `ohara daemon stop`.
