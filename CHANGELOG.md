@@ -73,6 +73,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1.92 (was declared as 1.85), released Linux binaries need glibc 2.39, and
   there is no Intel macOS binary: the Claude Code plugin now says to build
   from source there instead of failing on a download.
+- **A release is no longer published without an index-and-query test.** The
+  model-backed end-to-end tests now run on pull requests, on `main` and
+  before a release is published, and CI builds both binaries in release mode
+  on Apple silicon. The Apple silicon release build moves off the retired
+  `macos-14` runner.
 
 ## [0.14.3] - 2026-06-22
 
