@@ -30,18 +30,18 @@ const RELEASE_HOST = 'https://github.com/vss96/ohara/releases/download';
 const CACHE_ROOT = path.join(os.homedir(), '.cache', 'ohara-plugin');
 const CACHE_DIR = path.join(CACHE_ROOT, `v${OHARA_VERSION}`);
 
-function targetTriple() {
-  const { platform, arch } = process;
+function targetTriple(platform = process.platform, arch = process.arch) {
   if (platform === 'darwin' && arch === 'arm64') return 'aarch64-apple-darwin';
-  if (platform === 'darwin' && arch === 'x64') return 'x86_64-apple-darwin';
   if (platform === 'linux' && arch === 'x64') return 'x86_64-unknown-linux-gnu';
   if (platform === 'linux' && arch === 'arm64') return 'aarch64-unknown-linux-gnu';
   // Windows is intentionally omitted from ohara releases — ort_sys
   // (transitive via fastembed) fails to link against MSVC's CRT on the
   // standard runners. WSL users should use the Linux x86_64 binary.
+  // Intel macOS is not released either: ort ships no prebuilt for it.
   throw new Error(
-    `unsupported platform ${platform}-${arch}. Build ohara-mcp from source ` +
-    `(see https://github.com/vss96/ohara) and ensure it is on PATH.`
+    `no ohara-mcp release binary for ${platform}-${arch}. Build it from source ` +
+    `(see https://github.com/vss96/ohara#build-from-source) and register the ` +
+    `built binary as an MCP server instead of using this plugin.`
   );
 }
 

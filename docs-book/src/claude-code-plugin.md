@@ -47,15 +47,14 @@ Subsequent starts skip the download.
 The plugin's binary download matches the ohara release matrix:
 
 - macOS aarch64 (Apple Silicon)
-- macOS x86_64 (Intel)
 - Linux x86_64
 - Linux aarch64
 
 Windows is not shipped as a release binary (`ort_sys` link issue;
-WSL users can use the Linux x86_64 binary). Other targets need to
-build `ohara-mcp` from source and put it on `PATH` — but at that
-point you don't need the plugin's downloader; manual MCP wiring works
-just as well.
+WSL users can use the Linux x86_64 binary). Other targets, including
+Intel Macs, have no release binary: build `ohara-mcp` from source and
+[wire it into your MCP client](./mcp-clients.md) instead of using this
+plugin.
 
 ## Updating
 

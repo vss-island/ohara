@@ -13,13 +13,13 @@ pub fn vec_to_bytes(v: &[f32]) -> Vec<u8> {
 
 pub fn bytes_to_vec(b: &[u8]) -> Vec<f32> {
     debug_assert!(
-        b.len() % 4 == 0,
+        b.len().is_multiple_of(4),
         "vec_codec: byte length {} not f32-aligned",
         b.len()
     );
     let mut out = Vec::with_capacity(b.len() / 4);
-    for chunk in b.chunks_exact(4) {
-        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for chunk in b.as_chunks::<4>().0 {
+        out.push(f32::from_le_bytes(*chunk));
     }
     out
 }
