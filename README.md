@@ -81,16 +81,14 @@ Or grab a tarball directly from the [releases page](https://github.com/vss96/oha
 Intel Macs and Windows users build from source — see [Build from
 source](#build-from-source) below.
 
-> **Linux glibc baseline**: released binaries link against the
-> prebuilt `onnxruntime` shipped with `ort 2.0+` and require
-> **glibc ≥2.38** (Ubuntu 24.04+, Debian 13+, RHEL/Rocky 10+,
-> Fedora 39+). On older distros (Ubuntu 22.04, Debian 12, RHEL 9),
-> build from source — see [Build from source](#build-from-source)
-> below.
+> **Linux glibc baseline**: released binaries need **glibc ≥2.39**
+> (Ubuntu 24.04+, Debian 13+, RHEL/Rocky 10+, Fedora 40+). On older
+> distros (Ubuntu 22.04, Debian 12, RHEL 9), a default source build links
+> the same prebuilt `onnxruntime`, which itself needs a recent glibc.
 >
-> **Intel Macs (`x86_64-apple-darwin`)**: dropped from the released
-> matrix in v0.9.0 because ort 2.0.0-rc.12 ships its CoreML-featured
-> prebuilt as an Apple-Silicon-only xcframework. Build from source.
+> **Intel Macs (`x86_64-apple-darwin`)**: no released binary, and `ort`
+> ships no prebuilt `onnxruntime` for this target, so a source build needs
+> one of your own ([linking guide](https://ort.pyke.io/setup/linking)).
 
 ### Updating
 

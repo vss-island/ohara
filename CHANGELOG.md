@@ -69,6 +69,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Source builds link on Apple silicon again.** `cargo build --release`
   failed with `Undefined symbols: ___isPlatformVersionAtLeast` unless
   `--features coreml` was passed.
+- **The stated requirements match reality.** The minimum Rust version is
+  1.92 (was declared as 1.85), released Linux binaries need glibc 2.39, and
+  there is no Intel macOS binary: the Claude Code plugin now says to build
+  from source there instead of failing on a download.
 
 ## [0.14.3] - 2026-06-22
 

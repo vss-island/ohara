@@ -6,8 +6,8 @@ through the same flow.
 
 ## Build from source
 
-You need Rust 1.85 or newer (the toolchain is pinned in
-`rust-toolchain.toml` so `rustup` picks it up automatically). From a
+You need Rust 1.92 or newer (`rust-toolchain.toml` selects the stable
+channel, which `rustup` picks up automatically). From a
 fresh clone:
 
 ```sh

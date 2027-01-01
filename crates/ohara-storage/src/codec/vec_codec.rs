@@ -13,7 +13,7 @@ pub fn vec_to_bytes(v: &[f32]) -> Vec<u8> {
 
 pub fn bytes_to_vec(b: &[u8]) -> Vec<f32> {
     debug_assert!(
-        b.len() % 4 == 0,
+        b.len().is_multiple_of(4),
         "vec_codec: byte length {} not f32-aligned",
         b.len()
     );
