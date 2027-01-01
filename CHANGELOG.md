@@ -52,6 +52,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A different `OHARA_HOME` no longer gets another home's results.** The
+  CLI and `ohara-mcp` reused any running daemon of the same version, so
+  queries, `ohara index --incremental` and `ohara prune` could act on the
+  other home's indexes. A daemon is now used only for the home it serves,
+  and each home gets its own. The daemon registry moved to
+  `registry-v2.json`; `ohara daemon list` and `status` show each daemon's
+  home. Daemons started by an earlier build are not reused and exit when
+  idle.
 - **The daemon stops cleanly on SIGTERM and Ctrl-C.** It gives requests in
   flight up to 5 seconds, finishes any running index or prune job, then
   removes its socket, pid and readiness files. A second signal exits at once.

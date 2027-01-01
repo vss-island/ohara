@@ -5,6 +5,7 @@
 //! construct the engine (or call [`run_daemon`] for the default CPU
 //! providers) — keeping provider choice in one place per binary.
 
+use crate::client::discover::{LEGACY_REGISTRY_FILE, REGISTRY_FILE};
 use crate::engine::RetrievalEngine;
 use crate::error::EngineError;
 use crate::server::serve_unix;
@@ -262,46 +263,60 @@ pub(crate) async fn sweep_stale_versions(daemon_root: &std::path::Path, current_
             continue;
         }
         // Never adopt-and-delete a dir the registry didn't create
-        // (Registry::open would seed an empty registry.json).
-        if !entry.path().join("registry.json").exists() {
+        // (Registry::open would seed an empty registry file).
+        let registries: Vec<PathBuf> = [REGISTRY_FILE, LEGACY_REGISTRY_FILE]
+            .into_iter()
+            .map(|name| entry.path().join(name))
+            .filter(|path| path.exists())
+            .collect();
+        if registries.is_empty() {
             continue;
         }
-        let reg = match crate::registry::Registry::open(entry.path().join("registry.json")) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(dir = ?entry.path(), error = %e, "sweep: registry open failed");
-                continue;
-            }
-        };
-        let alive = match reg.list_alive() {
-            Ok(a) => a,
-            Err(_) => continue,
-        };
         let mut all_stopped = true;
-        for d in alive {
-            let req = crate::ipc::Request {
-                id: 1,
-                repo_path: None,
-                method: crate::ipc::RequestMethod::Shutdown,
-            };
-            match crate::client::Client::connect(&d.socket_path)
-                .call(req)
-                .await
-            {
-                Ok(_) => {
-                    let _ = reg.unregister(d.pid);
-                    tracing::info!(pid = d.pid, "sweep: shut down stale-version daemon");
-                }
-                Err(e) => {
-                    all_stopped = false;
-                    tracing::warn!(pid = d.pid, error = %e, "sweep: shutdown failed");
-                }
-            }
+        for path in &registries {
+            all_stopped &= shut_down_registered(path).await;
         }
         if all_stopped {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+}
+
+/// Ask every live daemon in the registry at `path` to shut down. True when
+/// none is left running.
+async fn shut_down_registered(path: &std::path::Path) -> bool {
+    let reg = match crate::registry::Registry::open(path) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(?path, error = %e, "sweep: registry open failed");
+            return false;
+        }
+    };
+    let Ok(alive) = reg.list_alive() else {
+        return false;
+    };
+    let mut all_stopped = true;
+    for d in alive {
+        let req = crate::ipc::Request {
+            id: 1,
+            repo_path: None,
+            method: crate::ipc::RequestMethod::Shutdown,
+        };
+        match crate::client::Client::connect(&d.socket_path)
+            .call(req)
+            .await
+        {
+            Ok(_) => {
+                let _ = reg.unregister(d.pid);
+                tracing::info!(pid = d.pid, "sweep: shut down stale-version daemon");
+            }
+            Err(e) => {
+                all_stopped = false;
+                tracing::warn!(pid = d.pid, error = %e, "sweep: shutdown failed");
+            }
+        }
+    }
+    all_stopped
 }
 
 #[cfg(test)]
@@ -331,12 +346,19 @@ mod tests {
             ohara_git_sha: None,
             started_at_unix: 1,
             last_health_unix: 1,
+            ohara_home: None,
         })
         .unwrap();
+
+        // A version dir holding only the current registry file name.
+        let later = root.join("0.0.2");
+        std::fs::create_dir_all(&later).unwrap();
+        crate::registry::Registry::open(later.join(REGISTRY_FILE)).unwrap();
 
         sweep_stale_versions(root, env!("CARGO_PKG_VERSION")).await;
 
         assert!(!stale.exists(), "stale version dir must be removed");
+        assert!(!later.exists(), "both registry file names are swept");
         assert!(current.exists(), "current version dir must be untouched");
     }
 
@@ -407,6 +429,7 @@ mod tests {
             ohara_git_sha: None,
             started_at_unix: now,
             last_health_unix: now,
+            ohara_home: None,
         })
         .unwrap();
 

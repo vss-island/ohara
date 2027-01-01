@@ -1,3 +1,4 @@
+use crate::client::DaemonHome;
 use crate::error::EngineError;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,17 +9,20 @@ pub struct SpawnedDaemon {
     pub socket_path: PathBuf,
 }
 
+/// Start `ohara serve` for `home` and wait until it is ready.
 pub fn spawn_daemon(
     ohara_binary: &Path,
     runtime_dir: &Path,
     ohara_version: &str,
     registry_path: &Path,
+    home: &DaemonHome,
 ) -> crate::Result<SpawnedDaemon> {
     spawn_daemon_inner(
         ohara_binary,
         runtime_dir,
         ohara_version,
         registry_path,
+        home,
         Duration::from_secs(10),
     )
 }
@@ -28,6 +32,7 @@ fn spawn_daemon_inner(
     runtime_dir: &Path,
     ohara_version: &str,
     registry_path: &Path,
+    home: &DaemonHome,
     readiness_timeout: Duration,
 ) -> crate::Result<SpawnedDaemon> {
     ensure_socket_dir(runtime_dir, current_uid())?;
@@ -46,6 +51,9 @@ fn spawn_daemon_inner(
         .arg(&ready_file)
         .arg("--registry-path")
         .arg(registry_path)
+        // The daemon must serve this client's home however it was spelled
+        // and wherever the daemon runs.
+        .env("OHARA_HOME", home.as_path())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .stdin(std::process::Stdio::null());
@@ -204,8 +212,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let registry = runtime.path().join("registry.json");
-        let result =
-            spawn_daemon(&script, runtime.path(), "0.7.4", &registry).expect("spawn within 10s");
+        let home = DaemonHome::resolve(runtime.path()).unwrap();
+        let result = spawn_daemon(&script, runtime.path(), "0.7.4", &registry, &home)
+            .expect("spawn within 10s");
         // Cleanup: kill the spawned child.
         unsafe { libc::kill(result.pid as i32, libc::SIGTERM) };
         assert!(result.pid > 0);
@@ -244,6 +253,7 @@ mod tests {
             runtime.path(),
             "0.7.4",
             &registry,
+            &DaemonHome::resolve(runtime.path()).unwrap(),
             Duration::from_millis(500),
         ) {
             Ok(_) => panic!("readiness must time out"),
@@ -284,6 +294,7 @@ mod tests {
             &runtime,
             "0.7.4",
             &registry,
+            &DaemonHome::resolve(dir.path()).unwrap(),
             Duration::from_millis(100),
         )
         .err()
@@ -311,6 +322,7 @@ mod tests {
             dir.path(),
             "0.7.4",
             &registry,
+            &DaemonHome::resolve(dir.path()).unwrap(),
             Duration::from_millis(100),
         );
         let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
