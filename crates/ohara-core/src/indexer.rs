@@ -354,6 +354,10 @@ impl Indexer {
             use crate::IgnoreFilter;
             symbols.retain(|symbol| !filter.is_ignored(&symbol.file_path));
         }
+        for symbol in &mut symbols {
+            let source = std::mem::take(&mut symbol.source_text);
+            symbol.source_text = crate::redact::redact_owned(source);
+        }
         match (owns_head_symbols, self.tip_context.as_ref()) {
             (false, _) => {}
             (true, Some(ctx)) => {

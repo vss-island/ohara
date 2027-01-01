@@ -144,6 +144,14 @@ async fn freshly_indexed_secrets_are_neither_stored_nor_returned() {
     let (_guard, home) = isolated_home();
     let (_dir, root) = repo_with_secrets();
     std::fs::write(root.join("private.rs"), "fn zebra_only_symbol() {}\n").unwrap();
+    std::fs::write(
+        root.join("connect.rs"),
+        format!(
+            "fn stored_symbol() {{\n    let password = \"{}\";\n}}\n",
+            fake_secret()
+        ),
+    )
+    .unwrap();
     commit_all(&git2::Repository::open(&root).unwrap(), "add helper");
     std::fs::write(root.join(".oharaignore"), "private.rs\n").unwrap();
     let storage = open_storage(&root).await;
@@ -181,6 +189,7 @@ async fn freshly_indexed_secrets_are_neither_stored_nor_returned() {
     let mut stored = Vec::new();
     database_bytes(home.path(), &mut stored);
     let stored = String::from_utf8_lossy(&stored);
+    assert!(stored.contains("stored_symbol"), "HEAD symbols are stored");
     assert!(!stored.contains(&fake_secret()), "secret stored on disk");
     assert!(
         !stored.contains("zebra_only_symbol"),
