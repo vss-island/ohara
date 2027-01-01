@@ -294,6 +294,7 @@ mod tests {
             &runtime,
             "0.7.4",
             &registry,
+            &DaemonHome::resolve(dir.path()).unwrap(),
             Duration::from_millis(100),
         )
         .err()
@@ -321,6 +322,7 @@ mod tests {
             dir.path(),
             "0.7.4",
             &registry,
+            &DaemonHome::resolve(dir.path()).unwrap(),
             Duration::from_millis(100),
         );
         let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
