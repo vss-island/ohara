@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Secrets in git history are no longer handed out.** `find_pattern` and
+  `explain_change` returned credentials that had been committed, even ones
+  deleted since. Secret files such as `.env`, `*.pem` and SSH keys are now
+  ignored by default, and known secret formats are replaced with
+  `[REDACTED]` before indexing and in every response. Ignore rules now also
+  apply at query time and to HEAD symbols. An existing index file **still
+  holds the old text on disk** until you run `ohara index --rebuild --yes`.
+  Redaction is best effort: **rotate any key that was ever committed.**
+
 ### Changed
 
 - **Faster on repositories with a long history.** Checking which search

@@ -80,6 +80,13 @@ match, not a deterministic lookup. (For deterministic results see
 unable to answer the query usefully — surface it to the user so they
 know to run `ohara index`.
 
+## Secrets and ignored paths
+
+Hits from [ignored paths](../architecture/indexing.md#path-aware-indexing--oharaignore),
+secret files included, are never returned. Secret values in diffs and commit
+messages show as `[REDACTED]`. This is
+[best effort](../architecture/indexing.md#secrets-in-history).
+
 ## Example
 
 Invocation from an MCP client:

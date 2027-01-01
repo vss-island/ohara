@@ -140,6 +140,14 @@ for them.
 | `hits[i]` | `EXACT` | This commit introduced these specific lines (git blame). |
 | `_meta.explain.related_commits[i]` | `INFERRED` | This commit touched the same file in the same time window, but doesn't necessarily own these lines. Use as context, not proof. |
 
+### Secrets and ignored files
+
+For an [ignored file](../architecture/indexing.md#path-aware-indexing--oharaignore),
+secret files included, `diff_excerpt` is empty and `limitation` says it was
+withheld; commit metadata and blamed lines remain. Elsewhere, secret values
+in excerpts and commit messages show as `[REDACTED]`. This is
+[best effort](../architecture/indexing.md#secrets-in-history).
+
 ## Example
 
 Invocation from an MCP client:

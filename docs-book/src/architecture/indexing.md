@@ -77,7 +77,8 @@ Three ignore layers merge in order, with the user layer winning so
 `!negate` patterns work:
 
 1. **Built-in defaults** (`BUILT_IN_DEFAULTS` in `ohara-core`) —
-   lockfiles, `node_modules/`, `target/`, `vendor/`, `dist/`, etc.
+   lockfiles, `node_modules/`, `target/`, `vendor/`, `dist/`, etc., and
+   [secret files](#secrets-in-history).
 2. **`.gitattributes`** — paths marked `linguist-generated=true` or
    `linguist-vendored=true`.
 3. **`.oharaignore`** at repo root — gitignore syntax, team-shared.
@@ -88,6 +89,49 @@ suggested `.oharaignore` rules. It is **print-only by default**; pass
 `--write --replace` to overwrite the whole file). Commits whose changed
 paths are 100% ignored are skipped without writing rows, while the tip
 still advances past them.
+
+The same rules apply to HEAD symbols and again at query time, read fresh on
+every request: `find_pattern` never returns a hit from an ignored path, even
+from an index built before the rule, and `explain_change` withholds its diff
+excerpts (commit metadata and blamed lines remain). A rename or copy *from*
+an ignored file counts as ignored.
+
+## Secrets in history
+
+Git history often holds credentials that were later deleted, and ohara hands
+history to coding agents. Two defences apply.
+
+**Secret files are ignored by default:** `.env`, `.env.*` and `*.env`
+(except `.example` / `.sample` / `.template` files), `*.pem`, `*.key`,
+`*.p12`, `*.pfx`, `*.ppk`, `*.jks`, `*.keystore`, `*.kdbx`, `id_rsa`,
+`id_dsa`, `id_ecdsa`, `id_ed25519`, `.netrc`, `_netrc`, `.pgpass`,
+`.htpasswd`, `.git-credentials` and `.aws/credentials`. A `!pattern` in
+`.oharaignore` brings one back; its content is still redacted.
+
+**Secret values are replaced with `[REDACTED]`** in diffs and commit
+messages, before they are embedded or stored and again in every
+`find_pattern` and `explain_change` response:
+
+- private key blocks;
+- AWS access key IDs, GitHub, GitLab, Slack, Stripe live, Google, OpenAI,
+  Anthropic and npm tokens;
+- passwords in URLs (`scheme://user:password@host`);
+- literals assigned to names ending in `api_key`, `secret`, `password`,
+  `token`, `private_key`, `access_key`, `credential` and the like.
+
+Redaction is **best effort**. It favours leaving code intact, so it misses,
+among others: secrets with no recognisable name or format, passphrases
+containing spaces, unquoted values made only of letters or only of digits in
+YAML or INI files, and the middle of a private key when a diff shows neither
+its first nor its last line. It can also redact a harmless literal, such as a
+test password. It is no replacement for **rotating a leaked key**.
+
+An index built by an earlier version is filtered and redacted when queried,
+but its file **still holds the original text on disk** until you rebuild it:
+
+```sh
+ohara index --rebuild --yes
+```
 
 ## `--incremental` fast path
 
