@@ -66,6 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ohara index --rebuild --yes`. The rebuild indexes only the current
   worktree's HEAD; then run `ohara index` in each other linked worktree
   to restore its commits.
+- **Source builds link on Apple silicon again.** `cargo build --release`
+  failed with `Undefined symbols: ___isPlatformVersionAtLeast` unless
+  `--features coreml` was passed.
 
 ## [0.14.3] - 2026-06-22
 
