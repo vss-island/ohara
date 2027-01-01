@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Other local users can no longer read your index.** With the usual umask,
+  ohara's directories were created `0755` and its databases `0644`. They are
+  now `0700` and `0600`, and existing installs are tightened the next time
+  ohara opens them. An existing directory you chose as `OHARA_HOME` keeps its
+  own mode; what ohara stores inside it is private.
+- **The daemon socket directory is checked before use.** ohara no longer uses
+  one in `/tmp` that is a symlink or belongs to another user; it warns and
+  runs without the daemon.
+- Updated the locked TLS, HTTP and JSON dependencies (rustls, openssl, h2,
+  quinn-proto, serde_json and others) past their published advisories.
+
 ### Changed
 
 - **Faster on repositories with a long history.** Checking which search
@@ -37,13 +50,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The opt-in INT8 reranker is now cached next to the other models, so it is
   downloaded once more after upgrading.
 
-### Security
-
-- Updated the locked TLS, HTTP and JSON dependencies (rustls, openssl, h2,
-  quinn-proto, serde_json and others) past their published advisories.
-
 ### Fixed
 
+- **A different `OHARA_HOME` no longer gets another home's results.** The
+  CLI and `ohara-mcp` reused any running daemon of the same version, so
+  queries, `ohara index --incremental` and `ohara prune` could act on the
+  other home's indexes. A daemon is now used only for the home it serves,
+  and each home gets its own. The daemon registry moved to
+  `registry-v2.json`; `ohara daemon list` and `status` show each daemon's
+  home. Daemons started by an earlier build are not reused and exit when
+  idle.
 - **`explain_change` and `ohara explain` no longer credit uncommitted lines
   to old commits.** Line numbers now refer to the working-tree file; lines
   that are not committed are listed in `uncommitted_lines` and lower
@@ -79,6 +95,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ohara index --rebuild --yes`. The rebuild indexes only the current
   worktree's HEAD; then run `ohara index` in each other linked worktree
   to restore its commits.
+- **Source builds link on Apple silicon again.** `cargo build --release`
+  failed with `Undefined symbols: ___isPlatformVersionAtLeast` unless
+  `--features coreml` was passed.
+- **The stated requirements match reality.** The minimum Rust version is
+  1.92 (was declared as 1.85), released Linux binaries need glibc 2.39, and
+  there is no Intel macOS binary: the Claude Code plugin now says to build
+  from source there instead of failing on a download.
+- **A release is no longer published without an index-and-query test.** The
+  model-backed end-to-end tests now run on pull requests, on `main` and
+  before a release is published, and CI builds both binaries in release mode
+  on Apple silicon. The Apple silicon release build moves off the retired
+  `macos-14` runner.
 
 ## [0.14.3] - 2026-06-22
 

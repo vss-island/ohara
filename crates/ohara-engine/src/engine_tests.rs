@@ -1626,6 +1626,7 @@ async fn a_stopping_daemon_stays_visible_and_refuses_work_until_its_queued_job_e
         ohara_git_sha: None,
         started_at_unix: stale_health,
         last_health_unix: stale_health,
+        ohara_home: None,
     };
     let stop = tokio_util::sync::CancellationToken::new();
     let daemon = tokio::spawn(crate::daemon::run_until_stopped(

@@ -1,6 +1,6 @@
 # Workspace overview
 
-ohara is a Cargo workspace (v0.14.3, Rust edition 2021, MSRV 1.85) of
+ohara is a Cargo workspace (v0.14.3, Rust edition 2021, MSRV 1.92) of
 **nine library and binary crates** plus an out-of-band `tests/perf`
 harness. Crate boundaries keep concrete I/O in dedicated adapters
 (`ohara-storage`, `ohara-embed`, `ohara-git`, `ohara-parse`) behind
@@ -131,6 +131,15 @@ Shared in-process retrieval engine and Unix-socket daemon runner
   registry heartbeat, graceful shutdown (`SHUTDOWN_GRACE = 5s`), and
   serialized per-repo index/prune jobs (`EnsureIndexed`, `IndexTip`,
   `PruneUnreachable`).
+
+A daemon serves one version and one `OHARA_HOME`. The CLI and
+`ohara-mcp` reuse it only when both match their own, and otherwise start
+another, so several can run side by side. Homes are compared as real
+directories (relative paths, symlinks and trailing slashes don't matter).
+The registry is `daemon/<version>/registry-v2.json` under the OS cache
+directory (`~/Library/Caches/ohara` on macOS, `$XDG_CACHE_HOME/ohara` or
+`~/.cache/ohara` elsewhere). `ohara daemon list` and `status` show each
+daemon's home; `ohara daemon stop` stops all of them.
 
 ### `ohara-harness`
 

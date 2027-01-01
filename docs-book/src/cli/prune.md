@@ -43,8 +43,8 @@ ohara prune [PATH]
 ## Where it runs
 
 Like `ohara index --incremental`, `prune` hands the work to a running
-`ohara serve` daemon of the same version when there is one, so the
-daemon stays the single writer for the index. It prunes in-process
+`ohara serve` daemon of the same version and `OHARA_HOME` when there is
+one, so the daemon stays the single writer for the index. It prunes in-process
 only when no such daemon is running or the daemon can't be reached; if
 the daemon accepted the request and then failed or timed out, the
 command fails instead of pruning in-process. The in-process path needs
