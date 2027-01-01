@@ -35,8 +35,7 @@ fn spawn_daemon_inner(
     home: &DaemonHome,
     readiness_timeout: Duration,
 ) -> crate::Result<SpawnedDaemon> {
-    std::fs::create_dir_all(runtime_dir)
-        .map_err(|e| EngineError::Internal(format!("mkdir runtime: {e}")))?;
+    ensure_socket_dir(runtime_dir, current_uid())?;
     let token = random_8();
     let socket = runtime_dir.join(format!("{ohara_version}-{token}.sock"));
     let pid_file = runtime_dir.join(format!("{ohara_version}-{token}.pid"));
@@ -142,6 +141,49 @@ fn detach_session(cmd: &mut Command) {
     }
 }
 
+/// Create the socket directory, or check that an existing one is safe to
+/// use: without `XDG_RUNTIME_DIR` it can sit in a shared `/tmp`, where
+/// another user may have created it first to intercept the socket. It must
+/// be a real directory owned by `uid`; one that is merely too open is
+/// tightened to 0700.
+#[cfg(unix)]
+fn ensure_socket_dir(dir: &Path, uid: u32) -> crate::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    let refuse = |reason: String| {
+        EngineError::Internal(format!(
+            "not using socket directory {}: {reason}",
+            dir.display()
+        ))
+    };
+    // An existing non-directory makes this fail; the checks below name why.
+    let created = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir);
+    let metadata = std::fs::symlink_metadata(dir).map_err(|e| refuse(e.to_string()))?;
+    if !metadata.is_dir() {
+        return Err(refuse("not a real directory".into()));
+    }
+    if metadata.uid() != uid {
+        return Err(refuse(format!("owned by uid {}", metadata.uid())));
+    }
+    created.map_err(|e| refuse(e.to_string()))?;
+    if metadata.mode() & 0o777 != 0o700 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| refuse(format!("chmod 0700: {e}")))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_socket_dir(dir: &Path, _uid: u32) -> crate::Result<()> {
+    std::fs::create_dir_all(dir).map_err(|e| EngineError::Internal(format!("mkdir runtime: {e}")))
+}
+
+fn current_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
 pub fn runtime_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR") {
         return PathBuf::from(d).join("ohara");
@@ -149,8 +191,7 @@ pub fn runtime_dir() -> PathBuf {
     let tmp = std::env::var_os("TMPDIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
-    let uid = unsafe { libc::geteuid() };
-    tmp.join(format!("ohara-{uid}"))
+    tmp.join(format!("ohara-{}", current_uid()))
 }
 
 #[cfg(test)]
@@ -237,5 +278,52 @@ mod tests {
             !alive_after,
             "spawn_daemon must terminate the child on readiness timeout (#79); pid {child_pid} still alive"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_refuses_a_symlinked_socket_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        let runtime = dir.path().join("runtime");
+        std::os::unix::fs::symlink(&target, &runtime).unwrap();
+        let registry = dir.path().join("registry.json");
+        let err = spawn_daemon_inner(
+            Path::new("/usr/bin/true"),
+            &runtime,
+            "0.7.4",
+            &registry,
+            Duration::from_millis(100),
+        )
+        .err()
+        .expect("a symlink must not be used");
+        assert!(err.to_string().contains("socket directory"), "got: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_dir_owned_by_another_user_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = ensure_socket_dir(dir.path(), current_uid() + 1).unwrap_err();
+        assert!(err.to_string().contains("owned by uid"), "got: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_tightens_an_open_socket_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let registry = dir.path().join("registry.json");
+        let _ = spawn_daemon_inner(
+            Path::new("/usr/bin/true"),
+            dir.path(),
+            "0.7.4",
+            &registry,
+            Duration::from_millis(100),
+        );
+        let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 }
