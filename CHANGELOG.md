@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Other local users can no longer read your index.** With the usual umask,
+  ohara's directories were created `0755` and its databases `0644`. They are
+  now `0700` and `0600`, and existing installs are tightened the next time
+  ohara opens them. An existing directory you chose as `OHARA_HOME` keeps its
+  own mode; what ohara stores inside it is private.
+- **The daemon socket directory is checked before use.** ohara no longer uses
+  one in `/tmp` that is a symlink or belongs to another user; it warns and
+  runs without the daemon.
+- Updated the locked TLS, HTTP and JSON dependencies (rustls, openssl, h2,
+  quinn-proto, serde_json and others) past their published advisories.
+
 ### Changed
 
 - **Faster on repositories with a long history.** Checking which search
@@ -36,11 +49,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   INT8 reranker is unchanged.
 - The opt-in INT8 reranker is now cached next to the other models, so it is
   downloaded once more after upgrading.
-
-### Security
-
-- Updated the locked TLS, HTTP and JSON dependencies (rustls, openssl, h2,
-  quinn-proto, serde_json and others) past their published advisories.
 
 ### Fixed
 
