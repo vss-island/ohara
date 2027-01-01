@@ -130,7 +130,9 @@ pub fn restrict_to_owner(path: &Path) {
 /// Whether ohara may change the mode of the existing directory `dir`.
 fn is_oharas(dir: &Path, home: &Path, default_home: Option<&Path>) -> bool {
     if dir == home {
-        return default_home == Some(home);
+        // A daemon is given its home with symlinks resolved.
+        let same_directory = |default: &Path| matches!((default.canonicalize(), home.canonicalize()), (Ok(a), Ok(b)) if a == b);
+        return default_home.is_some_and(|default| default == home || same_directory(default));
     }
     dir.starts_with(home)
 }
