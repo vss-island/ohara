@@ -4,7 +4,12 @@ User-facing release notes. The full commit log lives on
 [GitHub](https://github.com/vss96/ohara/commits/main); this page is
 the highlights.
 
-## Unreleased — Shared worktree store
+## v0.15.0 — Shared worktree store, private indexes
+
+**After upgrading:** ohara now ignores secret files and redacts known secret
+formats, but an index built earlier still holds the old text on disk. Run
+`ohara index --rebuild --yes` in each repository, and rotate any key that was
+ever committed. Redaction is best effort.
 
 A git clone and all of its linked worktrees now share one index.
 
