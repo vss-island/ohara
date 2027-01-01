@@ -684,6 +684,7 @@ async fn unindexed_blame_commit_is_hydrated_from_git() {
         query: &q,
         repo_id: &id,
         git_fallback: Some(&lookup),
+        ignore: &crate::LayeredIgnore::builtins_only(),
     })
     .await
     .unwrap();
@@ -719,6 +720,7 @@ async fn commit_unknown_to_both_storage_and_git_is_still_skipped() {
         query: &q,
         repo_id: &id,
         git_fallback: Some(&with_empty),
+        ignore: &crate::LayeredIgnore::builtins_only(),
     })
     .await
     .unwrap();
@@ -728,6 +730,7 @@ async fn commit_unknown_to_both_storage_and_git_is_still_skipped() {
         query: &q,
         repo_id: &id,
         git_fallback: None,
+        ignore: &crate::LayeredIgnore::builtins_only(),
     })
     .await
     .unwrap();
@@ -773,6 +776,7 @@ async fn no_fallback_keeps_legacy_behaviour() {
         query: &q,
         repo_id: &id,
         git_fallback: None,
+        ignore: &crate::LayeredIgnore::builtins_only(),
     })
     .await
     .unwrap();
@@ -797,10 +801,16 @@ async fn explain_change_with_fallback_hydrates_unindexed_commits_from_git() {
         last_args: Mutex::new(None),
     };
     let id = RepoId::from_parts("first", "/r");
-    let (hits, meta) =
-        explain_change_with_fallback(&storage, &blamer, Some(&lookup), &id, &fallback_query())
-            .await
-            .unwrap();
+    let (hits, meta) = explain_change_with_fallback(
+        &storage,
+        &blamer,
+        Some(&lookup),
+        &crate::LayeredIgnore::builtins_only(),
+        &id,
+        &fallback_query(),
+    )
+    .await
+    .unwrap();
     assert_eq!(hits.len(), 2);
     assert_eq!(hits[0].commit_sha, u, "the git-hydrated commit is newest");
     assert!((meta.blame_coverage - 1.0).abs() < 1e-6);

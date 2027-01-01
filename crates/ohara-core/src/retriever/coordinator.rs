@@ -11,6 +11,7 @@
 //! the pipeline. Step 1 talks to storage via the lane trait.
 
 use crate::embed::RerankProvider;
+use crate::ignore::IgnoreFilter;
 use crate::perf_trace::timed_phase;
 use crate::query::PatternQuery;
 use crate::retriever::{ranking, rerank, RankingWeights, RetrievalLane};
@@ -26,6 +27,9 @@ use std::sync::Arc;
 /// `lane_top_k` candidates (storage caps a lane at 255).
 const VISIBILITY_OVERFETCH: usize = 3;
 
+/// The most candidates storage returns for one lane.
+const MAX_LANE_FETCH: usize = u8::MAX as usize;
+
 /// Per-call inputs to [`run`].
 pub struct RunContext<'a> {
     /// The query being served.
@@ -39,6 +43,8 @@ pub struct RunContext<'a> {
     /// When `Some`, candidates not reachable from the scope's HEAD are
     /// dropped before RRF fusion. `None` leaves behaviour unchanged.
     pub visibility: Option<VisibilityScope<'a>>,
+    /// When `Some`, hunks of ignored paths are dropped before RRF fusion.
+    pub ignore: Option<&'a dyn IgnoreFilter>,
 }
 
 /// Run the full coordinator pipeline.
@@ -63,6 +69,7 @@ pub async fn run(
         final_k,
         now_unix,
         visibility,
+        ignore,
     } = context;
     // 1. Fire all lanes in parallel. Disabled lanes return Ok(vec![])
     //    without touching storage. Lanes gather up to `lane_top_k`
@@ -75,29 +82,17 @@ pub async fn run(
         Some(_) => lane_k.saturating_mul(VISIBILITY_OVERFETCH),
         None => lane_k,
     };
-    let lane_futures = lanes.iter().map(|l| l.search(query, repo_id, fetch_k));
-    let lane_results: Vec<crate::Result<Vec<HunkHit>>> = join_all(lane_futures).await;
-
-    // 2. Build per-lane ranked id lists + a HunkId -> Arc<HunkHit> lookup.
-    //    The first lane to report an id wins for similarity; downstream
-    //    rerank/recency steps overwrite this anyway. Each hit is moved
-    //    into the map once (no clone) and shared by refcount thereafter.
-    let mut by_id: HashMap<HunkId, Arc<HunkHit>> = HashMap::new();
-    let mut rankings: Vec<Vec<HunkId>> = Vec::with_capacity(lanes.len());
-    for result in lane_results {
-        let hits = result?;
-        let ranking: Vec<HunkId> = hits
-            .into_iter()
-            .map(|h| {
-                let id = h.hunk_id;
-                // `or_insert_with` consumes `h` only on the first sighting
-                // of an id; later duplicates from other lanes drop it.
-                by_id.entry(id).or_insert_with(|| Arc::new(h));
-                id
-            })
-            .collect();
-        rankings.push(ranking);
+    let mut gathered = gather(lanes, query, repo_id, fetch_k, ignore).await?;
+    // An index built before an ignore rule can fill a lane with hits that
+    // are all dropped; ask once for as many as storage returns.
+    if gathered.crowded && fetch_k < MAX_LANE_FETCH {
+        gathered = gather(lanes, query, repo_id, MAX_LANE_FETCH, ignore).await?;
     }
+    let Gathered {
+        mut rankings,
+        mut by_id,
+        ..
+    } = gathered;
 
     // 2b. Drop candidates the querying worktree cannot see, before the
     //     rerank pool is cut, then cut each ranking back to `lane_k`. The
@@ -105,9 +100,9 @@ pub async fn run(
     //     lane whose top `fetch_k` are all invisible still loses recall.
     if let Some(scope) = visibility {
         retain_visible(&mut rankings, &mut by_id, scope).await?;
-        for ranking in &mut rankings {
-            ranking.truncate(lane_k);
-        }
+    }
+    for ranking in &mut rankings {
+        ranking.truncate(lane_k);
     }
 
     // 3. RRF fuse + truncate to rerank pool. `fuse_to_pool` shares hits
@@ -150,6 +145,57 @@ pub async fn run(
     // 6. Truncate to caller's final_k.
     hits.truncate(final_k);
     Ok(hits)
+}
+
+/// Candidates of one pass over the lanes.
+struct Gathered {
+    rankings: Vec<Vec<HunkId>>,
+    by_id: HashMap<HunkId, Arc<HunkHit>>,
+    /// A lane came back full and lost some of it to the ignore filter.
+    crowded: bool,
+}
+
+/// Fire all lanes in parallel and build per-lane ranked id lists plus a
+/// `HunkId -> Arc<HunkHit>` lookup, without ignored hunks. The first lane to
+/// report an id wins for similarity; later rerank/recency steps overwrite it.
+/// Each hit is moved into the map once and shared by refcount thereafter.
+async fn gather(
+    lanes: &[Box<dyn RetrievalLane>],
+    query: &PatternQuery,
+    repo_id: &RepoId,
+    fetch_k: usize,
+    ignore: Option<&dyn IgnoreFilter>,
+) -> crate::Result<Gathered> {
+    let lane_futures = lanes.iter().map(|l| l.search(query, repo_id, fetch_k));
+    let lane_results: Vec<crate::Result<Vec<HunkHit>>> = join_all(lane_futures).await;
+
+    let mut by_id: HashMap<HunkId, Arc<HunkHit>> = HashMap::new();
+    let mut rankings: Vec<Vec<HunkId>> = Vec::with_capacity(lanes.len());
+    let mut crowded = false;
+    for result in lane_results {
+        let mut hits = result?;
+        let fetched = hits.len();
+        if let Some(filter) = ignore {
+            hits.retain(|h| !filter.is_hunk_ignored(&h.hunk.file_path, &h.hunk.diff_text));
+        }
+        crowded |= fetched >= fetch_k && hits.len() < fetched;
+        let ranking: Vec<HunkId> = hits
+            .into_iter()
+            .map(|h| {
+                let id = h.hunk_id;
+                // `or_insert_with` consumes `h` only on the first sighting
+                // of an id; later duplicates from other lanes drop it.
+                by_id.entry(id).or_insert_with(|| Arc::new(h));
+                id
+            })
+            .collect();
+        rankings.push(ranking);
+    }
+    Ok(Gathered {
+        rankings,
+        by_id,
+        crowded,
+    })
 }
 
 /// Ask the oracle once about every distinct commit in `by_id`, then remove
@@ -222,6 +268,7 @@ mod tests {
             final_k,
             now_unix: 1_700_000_000,
             visibility,
+            ignore: None,
         }
     }
 

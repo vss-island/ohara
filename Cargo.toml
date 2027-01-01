@@ -65,6 +65,9 @@ blake3 = "1"
 tempfile = "3"
 async-trait = "0.1"
 tokio-util = { version = "0.7", features = ["rt"] }
+# Secret redaction (`ohara_core::redact`): backtracking-free matching, so
+# large diffs and minified lines stay linear. Already in the graph.
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 ulid = { version = "1", features = ["serde"] }
 num_cpus = "1"
 fs2 = "0.4"

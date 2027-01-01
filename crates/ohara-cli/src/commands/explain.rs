@@ -42,7 +42,9 @@ pub struct Args {
 /// [`ohara_core::explain::explain_change`]. Used both as the direct standalone
 /// path and as the fallback when the daemon is unavailable or disabled.
 async fn run_standalone(canonical: &Path, q: ExplainQuery) -> Result<ExplainResult> {
-    let repo_id = super::resolve_repo_id(canonical)?.repo_id;
+    let identity = super::resolve_repo_id(canonical)?;
+    let ignore = ohara_core::LayeredIgnore::load(&identity.worktree_path)?;
+    let repo_id = identity.repo_id;
     let db_path = super::index_db_path(&repo_id)?;
     let storage =
         Arc::new(timed_phase("storage_open", ohara_storage::SqliteStorage::open(&db_path)).await?);
@@ -52,6 +54,7 @@ async fn run_standalone(canonical: &Path, q: ExplainQuery) -> Result<ExplainResu
         storage.as_ref(),
         &blamer,
         Some(&blamer),
+        &ignore,
         &repo_id,
         &q,
     )

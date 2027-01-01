@@ -22,14 +22,19 @@ impl HunkChunkStage {
         let raw_hunks = source.hunks_for_commit(&commit.commit_sha).await?;
         let records = raw_hunks
             .into_iter()
-            .map(|h| HunkRecord {
-                commit_sha: h.commit_sha.clone(),
-                file_path: h.file_path.clone(),
-                diff_text: h.diff_text.clone(),
-                // Prepend the commit message so the embedding stage
-                // has full semantic context even for terse hunks.
-                semantic_text: format!("{}\n\n{}", commit.message, h.diff_text),
-                source_hunk: h,
+            .map(|mut h| {
+                // Everything downstream (embedding, cache keys, storage)
+                // must only ever see the redacted text.
+                h.diff_text = crate::redact::redact_owned(h.diff_text);
+                HunkRecord {
+                    commit_sha: h.commit_sha.clone(),
+                    file_path: h.file_path.clone(),
+                    diff_text: h.diff_text.clone(),
+                    // Prepend the commit message so the embedding stage
+                    // has full semantic context even for terse hunks.
+                    semantic_text: format!("{}\n\n{}", commit.message, h.diff_text),
+                    source_hunk: h,
+                }
             })
             .collect();
         Ok(records)

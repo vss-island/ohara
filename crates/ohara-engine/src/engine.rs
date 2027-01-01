@@ -320,10 +320,12 @@ impl RetrievalEngine {
         query: ExplainQuery,
     ) -> crate::Result<ExplainResult> {
         let handle = self.open_repo(repo_path).await?;
+        let ignore = open::load_ignore(&handle.repo_path)?;
         let (hits, meta) = ohara_core::explain::explain_change_with_fallback(
             &*handle.store.storage,
             handle.blamer.as_ref(),
             Some(handle.blamer.as_ref()),
+            &ignore,
             &handle.repo_id,
             &query,
         )

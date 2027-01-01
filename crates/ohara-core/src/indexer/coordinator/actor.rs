@@ -218,11 +218,12 @@ pub(super) async fn run_commit_owned(
     cache_storage: Option<Arc<dyn crate::storage::StorageCache>>,
     ignore_filter: Option<Arc<dyn crate::IgnoreFilter>>,
     repo: RepoId,
-    commit: CommitMeta,
+    mut commit: CommitMeta,
     commit_source: Arc<dyn CommitSource>,
     symbol_source: Arc<dyn SymbolSource>,
     extractor: Arc<dyn AtomicSymbolExtractor>,
 ) -> Result<CommitWorkResult> {
+    commit.message = crate::redact::redact_owned(commit.message);
     // Stage 2: hunk chunk (timed).
     let extract_start = Instant::now();
     let mut records = HunkChunkStage::run(commit_source.as_ref(), &commit).await?;
@@ -231,7 +232,7 @@ pub(super) async fn run_commit_owned(
     // Plan 26: drop ignored paths before downstream stages.
     let paths_total = records.len();
     if let Some(filter) = ignore_filter.as_ref() {
-        records.retain(|r| !filter.is_ignored(&r.file_path));
+        records.retain(|r| !filter.is_hunk_ignored(&r.file_path, &r.diff_text));
     }
     let paths_kept = records.len();
     if paths_total > 0 && paths_kept == 0 {

@@ -6,6 +6,8 @@
 
 use crate::diff_text::{truncate_diff, DIFF_EXCERPT_MAX_LINES};
 use crate::explain::{ExplainHit, RelatedCommit};
+use crate::ignore::IgnoreFilter;
+use crate::redact::{redact, redact_owned};
 use crate::storage::StorageExplain;
 use crate::types::{Provenance, RepoId};
 use crate::Result;
@@ -51,6 +53,8 @@ pub struct HydrateInputs<'a> {
     /// Resolves blame SHAs that storage does not hold. `None` keeps the
     /// skip-and-report behaviour for every unindexed SHA.
     pub git_fallback: Option<&'a dyn super::CommitLookup>,
+    /// Diff excerpts of ignored files are withheld.
+    pub ignore: &'a dyn IgnoreFilter,
 }
 
 /// Hydrate a pre-computed [`super::Blame`] into `HydratedBlame`.
@@ -64,7 +68,9 @@ pub async fn hydrate_blame_results(input: HydrateInputs<'_>) -> Result<HydratedB
         query,
         repo_id,
         git_fallback,
+        ignore,
     } = input;
+    let mut withheld = ignore.is_ignored(&query.file);
     let super::Blame {
         ranges: blame_ranges,
         uncommitted_lines,
@@ -104,12 +110,13 @@ pub async fn hydrate_blame_results(input: HydrateInputs<'_>) -> Result<HydratedB
                     let hunks = storage
                         .get_hunks_for_file_in_commit(repo_id, &cm.commit_sha, &query.file)
                         .await?;
-                    let joined: String = hunks
+                    let shown: Vec<&str> = hunks
                         .iter()
+                        .filter(|h| !ignore.is_hunk_ignored(&query.file, &h.diff_text))
                         .map(|h| h.diff_text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    truncate_diff(&joined, DIFF_EXCERPT_MAX_LINES)
+                        .collect();
+                    withheld |= shown.len() < hunks.len();
+                    truncate_diff(&redact(&shown.join("\n")), DIFF_EXCERPT_MAX_LINES)
                 } else {
                     (String::new(), false)
                 };
@@ -118,7 +125,7 @@ pub async fn hydrate_blame_results(input: HydrateInputs<'_>) -> Result<HydratedB
                     .unwrap_or_default();
                 hits.push(ExplainHit {
                     commit_sha: cm.commit_sha.clone(),
-                    commit_message: cm.message.clone(),
+                    commit_message: redact(&cm.message).into_owned(),
                     commit_author: cm.author.clone(),
                     commit_date: date,
                     blame_lines: r.lines,
@@ -145,7 +152,7 @@ pub async fn hydrate_blame_results(input: HydrateInputs<'_>) -> Result<HydratedB
                 fallback_shas.push(r.commit_sha.clone());
                 hits.push(ExplainHit {
                     commit_sha: r.commit_sha,
-                    commit_message: cm.message,
+                    commit_message: redact_owned(cm.message),
                     commit_author: cm.author,
                     commit_date: DateTime::<Utc>::from_timestamp(cm.ts, 0)
                         .map(|d| d.to_rfc3339())
@@ -176,6 +183,11 @@ pub async fn hydrate_blame_results(input: HydrateInputs<'_>) -> Result<HydratedB
             clamped_start,
             clamped_end,
         ),
+        (withheld && query.include_diff).then(|| {
+            "diff excerpts withheld: the file, or the one it was renamed from, \
+             matches ohara's ignore rules"
+                .to_string()
+        }),
     ]
     .into_iter()
     .flatten()
@@ -358,7 +370,7 @@ pub(crate) async fn collect_related_commits(
                 .unwrap_or_default();
             out.push(RelatedCommit {
                 commit_sha: cm.commit_sha,
-                commit_message: cm.message,
+                commit_message: redact_owned(cm.message),
                 commit_author: cm.author,
                 commit_date: date,
                 touched_hunks: touched,
@@ -469,6 +481,7 @@ mod tests {
             query: &query,
             repo_id: &repo_id,
             git_fallback: None,
+            ignore: &crate::LayeredIgnore::builtins_only(),
         })
         .await
         .unwrap();
@@ -519,6 +532,7 @@ mod tests {
             query: &query,
             repo_id: &repo_id,
             git_fallback: None,
+            ignore: &crate::LayeredIgnore::builtins_only(),
         })
         .await
         .unwrap();
